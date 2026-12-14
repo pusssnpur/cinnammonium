@@ -293,7 +293,7 @@ struct LiveEmulatorDisplayView: View {
                         )
                     MetalDisplayView { layer in
                         self.metalLayer = layer
-                        bridge.attachMetalLayer(layer)
+                        bridge.attach(layer)
                     }
                         .frame(width: 210, height: 256)
                         .clipShape(RoundedRectangle(cornerRadius: 36, style: .continuous))
@@ -332,7 +332,7 @@ struct LiveEmulatorDisplayView: View {
             } else {
                 MetalDisplayView { layer in
                     self.metalLayer = layer
-                    bridge.attachMetalLayer(layer)
+                    bridge.attach(layer)
                 }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipShape(RoundedRectangle(cornerRadius: 16))

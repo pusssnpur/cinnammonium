@@ -1,4 +1,5 @@
 #include "gfx/metal_bridge.h"
+#include <algorithm>
 
 #if defined(__APPLE__)
 #import <Metal/Metal.h>

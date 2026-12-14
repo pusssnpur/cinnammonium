@@ -16,20 +16,30 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.cinnammonium.app
         SWIFT_VERSION: "5.9"
         CLANG_CXX_LANGUAGE_STANDARD: c++20
+        CLANG_CXX_LIBRARY: libc++
         HEADER_SEARCH_PATHS:
           - "$(PROJECT_DIR)/../src"
         OTHER_LDFLAGS:
           - "-lcinnammonium_core"
+          - "-lc++"
         LIBRARY_SEARCH_PATHS:
           - "$(PROJECT_DIR)/../build-ios"
         SWIFT_OBJC_BRIDGING_HEADER: Cinnammonium/EmulatorBridge.h
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""
     dependencies:
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: UIKit.framework
       - target: CinnammoniumJITHelper
         embed: true
     info:
       path: Cinnammonium/Info.plist
       properties:
         CFBundleDisplayName: Cinnammonium
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
         UILaunchScreen: {}
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
@@ -43,9 +53,15 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.cinnammonium.app.jithelper
         SWIFT_VERSION: "5.9"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""
     info:
       path: JITHelper/Info.plist
       properties:
         CFBundleDisplayName: CinnammoniumJITHelper
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.extensionkit.generic
+          NSExtensionPrincipalClass: CinnammoniumJITHelper

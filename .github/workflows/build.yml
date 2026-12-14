@@ -1,0 +1,86 @@
+name: Build Cinnammonium (Linux Tests & iOS IPA)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  linux-build-and-test:
+    name: Linux Core Build & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Configure & Build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+
+      - name: Run Unit & Integration Tests
+        run: |
+          ctest --test-dir build --output-on-failure
+          ./build/cinnammonium_tests
+          ./build/cinnammonium --list-profiles
+
+  ios-build-ipa:
+    name: iOS arm64 Build & Unsigned IPA
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Build Tools (Ninja & XcodeGen)
+        run: brew install ninja xcodegen
+
+      - name: Cross-Compile libcinnammonium_core.a for iOS arm64
+        run: |
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          cmake -B build-ios -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="${SDK_PATH}" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+            -DCINNAMONIUM_IOS_TARGET=ON \
+            -DCINNAMONIUM_BUILD_TESTS=OFF
+          cmake --build build-ios
+          ls -lh build-ios/libcinnammonium_core.a
+
+      - name: Generate Xcode Project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build Cinnammonium.app (iphoneos arm64)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project Cinnammonium.xcodeproj \
+            -scheme Cinnammonium \
+            -sdk iphoneos \
+            -arch arm64 \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package Unsigned IPA
+        run: |
+          APP_PATH=$(find ios/build/Build/Products/Release-iphoneos -maxdepth 1 -name "Cinnammonium.app" | head -n 1)
+          test -n "${APP_PATH}"
+          mkdir -p dist/Payload
+          cp -R "${APP_PATH}" dist/Payload/
+          (cd dist && zip -qr Cinnammonium-ios-unsigned.ipa Payload)
+          ls -lh dist/Cinnammonium-ios-unsigned.ipa
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cinnammonium-ios-unsigned-ipa
+          path: dist/Cinnammonium-ios-unsigned.ipa

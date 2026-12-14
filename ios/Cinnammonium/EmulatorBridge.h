@@ -30,6 +30,9 @@ NS_ASSUME_NONNULL_BEGIN
          metalLayer:(nullable CAMetalLayer *)layer
               error:(NSError * _Nullable * _Nullable)error;
 
+// Attach or re-attach the live CAMetalLayer presenter once the display view appears.
+- (void)attachMetalLayer:(CAMetalLayer *)layer;
+
 // Virtualized Apple Watch HID inputs (routed to iDroid-style WatchHidHub)
 - (void)sendTouchX:(float)normX y:(float)normY pressure:(float)pressure phase:(uint8_t)phase;
 - (void)sendDigitalCrownScroll:(float)deltaDetents;

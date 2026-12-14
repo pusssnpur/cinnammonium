@@ -232,22 +232,32 @@ bool IpswExtractor::prepare_rootfs(const ExtractOptions& opts, BootLayout& out, 
         }
     }
 
-    if (opts.on_progress) opts.on_progress("Writing Cinnammonium watchOS identity & NanoRegistry seeds", 0.80f);
+    if (opts.on_progress) opts.on_progress("Writing Cinnammonium identity & OS seeds", 0.80f);
+
+    const std::string machine = manifest.product_type.empty() ? "Watch7,1" : manifest.product_type;
+    const bool is_watch = (machine.rfind("Watch", 0) == 0);
+    const bool is_ipad  = (machine.rfind("iPad", 0) == 0);
+    const bool is_mac   = (machine.rfind("Mac", 0) == 0 || machine.rfind("VirtualMac", 0) == 0);
+
+    uint32_t pw = 1170, ph = 2532; // iPhone default
+    if (is_watch)     { pw = 396;  ph = 484; }
+    else if (is_ipad) { pw = 1488; ph = 2266; }
+    else if (is_mac)  { pw = 1440; ph = 900; }
 
     // Write identity file consumed by profile::detect_from_rootfs()
     {
         std::ofstream idf(root / "System/Library/Caches/cinnammonium/identity");
-        idf << "machine=" << (manifest.product_type.empty() ? "Watch7,1" : manifest.product_type) << "\n"
+        idf << "machine=" << machine << "\n"
             << "board=" << (manifest.board_config.empty() ? "N207AP" : manifest.board_config) << "\n"
             << "os_version=" << (manifest.product_version.empty() ? "11.0" : manifest.product_version) << "\n"
             << "os_build=" << (manifest.build_version.empty() ? "22R349" : manifest.build_version) << "\n"
-            << "panel_width=396\n"
-            << "panel_height=484\n";
+            << "panel_width=" << pw << "\n"
+            << "panel_height=" << ph << "\n";
     }
 
-    // Seed pre-paired NanoRegistry & Carousel preferences in the writable overlay so
-    // Carousel skips Setup Assistant / iPhone pairing UI on first boot.
-    {
+    // For watchOS, seed pre-paired NanoRegistry & Carousel preferences in the writable overlay
+    // so Carousel skips Setup Assistant / iPhone pairing UI on first boot.
+    if (is_watch) {
         std::ofstream nr(overlay / "var/mobile/Library/Preferences/com.apple.NanoRegistry.plist");
         nr << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
            << "<plist version=\"1.0\"><dict>\n"
@@ -256,8 +266,7 @@ bool IpswExtractor::prepare_rootfs(const ExtractOptions& opts, BootLayout& out, 
            << "  <key>PairingStorePath</key><string>/var/mobile/Library/NanoRegistry/PairedDevice</string>\n"
            << "  <key>CompanionProductType</key><string>iPhone16,2</string>\n"
            << "</dict></plist>\n";
-    }
-    {
+
         std::ofstream csl(overlay / "var/mobile/Library/Preferences/com.apple.Carousel.plist");
         csl << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
             << "<plist version=\"1.0\"><dict>\n"
@@ -269,12 +278,14 @@ bool IpswExtractor::prepare_rootfs(const ExtractOptions& opts, BootLayout& out, 
     out.manifest = manifest;
     out.rootfs_dir = root.string();
     out.overlay_dir = overlay.string();
-    out.carousel_path = "/System/Library/CoreServices/Carousel.app/Carousel";
+    out.carousel_path = is_watch ? "/System/Library/CoreServices/Carousel.app/Carousel"
+                                 : (is_mac ? "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
+                                           : "/System/Library/CoreServices/SpringBoard.app/SpringBoard");
     out.dyld_path = "/usr/lib/dyld";
     out.shared_cache_path = "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e";
     out.ready = true;
 
-    if (opts.on_progress) opts.on_progress("watchOS IPSW ready to boot", 1.0f);
+    if (opts.on_progress) opts.on_progress("IPSW extracted and ready to boot", 1.0f);
     return true;
 }
 

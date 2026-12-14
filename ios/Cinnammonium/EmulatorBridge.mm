@@ -149,6 +149,20 @@
     return YES;
 }
 
+- (void)attachMetalLayer:(CAMetalLayer *)layer {
+    if (!layer) return;
+    if (_watchSession) {
+        [self wireWatchTapticAndMetal:layer];
+    } else if (_surfaces) {
+        if (!_metal) _metal = std::make_unique<cinna::gfx::MetalBridge>();
+        _metal->attach_layer((__bridge void *)layer);
+        cinna::gfx::MetalBridge *metal = _metal.get();
+        _surfaces->set_frame_callback([metal](const cinna::gfx::Surface &s) {
+            if (metal) metal->present_surface(s);
+        });
+    }
+}
+
 - (void)sendTouchX:(float)normX y:(float)normY pressure:(float)pressure phase:(uint8_t)phase {
     if (_watchSession) {
         _watchSession->hid().push_touch(normX, normY, pressure,

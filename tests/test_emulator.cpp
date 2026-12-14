@@ -179,6 +179,25 @@ void test_watchos_ipsw_boot_and_carousel_session() {
     CHECK(session.layout().manifest.is_arm64_watch == true);
     CHECK(session.layout().manifest.is_aea_encrypted == true);
     CHECK(std::filesystem::exists(work_dir + "/overlay/var/mobile/Library/Preferences/com.apple.NanoRegistry.plist"));
+    CHECK(std::filesystem::exists(work_dir + "/overlay/private/var/db/com.apple.xpc.launchd/disabled.plist"));
+
+    // Verify IOAcceleratorES + IOMobileFramebuffer UserClients
+    auto gpu_client = session.kernel()->iokit().open_user_client("IOAcceleratorES");
+    CHECK(gpu_client != nullptr);
+    cinna::kern::iokit::ExternalMethodArgs gargs;
+    gargs.selector = 0; // new_context
+    CHECK(gpu_client->external_method(gargs) == 0 && !gargs.scalar_out.empty());
+
+    auto disp_client = session.kernel()->iokit().open_user_client("IOMobileFramebuffer");
+    CHECK(disp_client != nullptr);
+    bool disp_swapped = false;
+    session.surfaces().set_frame_callback([&](const cinna::gfx::Surface& s) {
+        CHECK(s.width == 396 && s.height == 484);
+        disp_swapped = true;
+    });
+    cinna::kern::iokit::ExternalMethodArgs dargs;
+    dargs.selector = 1; // swap_submit
+    CHECK(disp_client->external_method(dargs) == 0 && disp_swapped);
 
     // Test NanoRegistry Mach port reply (bypassing iPhone pairing screen)
     auto nr_port = session.kernel()->ipc().bootstrap_lookup("com.apple.nanoregistry.paireddeviceregistry");

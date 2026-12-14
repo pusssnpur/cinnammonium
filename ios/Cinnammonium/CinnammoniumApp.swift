@@ -309,14 +309,19 @@ struct FirmwarePickerView: View {
                     let rootfsDir = workDir.appendingPathComponent("rootfs").path
                     try bridge.extractDmg(atPath: decDmg.path, toRootfs: rootfsDir)
 
-                    // Launch extracted primary binary in-process via Henge tl_load + StikJIT if JIT is active
-                    let candidates = [
+                    // Launch ordered iDroid daemon sequence in-process via Henge tl_load + StikJIT
+                    let daemons = [
+                        "\(rootfsDir)/usr/sbin/notifyd",
+                        "\(rootfsDir)/usr/sbin/cfprefsd",
+                        "\(rootfsDir)/usr/libexec/backboardd",
                         "\(rootfsDir)/System/Library/CoreServices/Carousel.app/Carousel",
                         "\(rootfsDir)/System/Library/CoreServices/SpringBoard.app/SpringBoard",
                         "\(rootfsDir)/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
                     ]
-                    if let bin = candidates.first(where: { fm.fileExists(atPath: $0) }), bridge.isJitAllocated() {
-                        try? bridge.launch(inProcessMachO: bin)
+                    if bridge.isJitAllocated() {
+                        for bin in daemons where fm.fileExists(atPath: bin) {
+                            try? bridge.launch(inProcessMachO: bin)
+                        }
                     }
                 }
 

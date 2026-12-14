@@ -219,12 +219,18 @@ extern "C" {
 
     NSString *dyldDst = [rootfsPath stringByAppendingPathComponent:@"usr/lib/dyld"];
     NSString *scDst   = [rootfsPath stringByAppendingPathComponent:@"System/Library/Caches/com.apple.dyld"];
+    NSString *notDst  = [rootfsPath stringByAppendingPathComponent:@"usr/sbin/notifyd"];
+    NSString *cfpDst  = [rootfsPath stringByAppendingPathComponent:@"usr/sbin/cfprefsd"];
+    NSString *bbDst   = [rootfsPath stringByAppendingPathComponent:@"usr/libexec/backboardd"];
     NSString *cslDst  = [rootfsPath stringByAppendingPathComponent:@"System/Library/CoreServices/Carousel.app"];
     NSString *sbDst   = [rootfsPath stringByAppendingPathComponent:@"System/Library/CoreServices/SpringBoard.app"];
     NSString *fndDst  = [rootfsPath stringByAppendingPathComponent:@"System/Library/CoreServices/Finder.app"];
 
     tl_volume_extract(vol, "/usr/lib/dyld", dyldDst.UTF8String, errbuf, sizeof(errbuf));
     tl_volume_extract(vol, "/System/Library/Caches/com.apple.dyld", scDst.UTF8String, errbuf, sizeof(errbuf));
+    tl_volume_extract(vol, "/usr/sbin/notifyd", notDst.UTF8String, errbuf, sizeof(errbuf));
+    tl_volume_extract(vol, "/usr/sbin/cfprefsd", cfpDst.UTF8String, errbuf, sizeof(errbuf));
+    tl_volume_extract(vol, "/usr/libexec/backboardd", bbDst.UTF8String, errbuf, sizeof(errbuf));
     tl_volume_extract(vol, "/System/Library/CoreServices/Carousel.app", cslDst.UTF8String, errbuf, sizeof(errbuf));
     tl_volume_extract(vol, "/System/Library/CoreServices/SpringBoard.app", sbDst.UTF8String, errbuf, sizeof(errbuf));
     tl_volume_extract(vol, "/System/Library/CoreServices/Finder.app", fndDst.UTF8String, errbuf, sizeof(errbuf));

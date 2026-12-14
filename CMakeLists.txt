@@ -21,6 +21,7 @@ set(CORE_SOURCES
     src/loader/watchos_patcher.cpp
     src/loader/shared_cache.cpp
     src/ipsw/ipsw_extractor.cpp
+    src/ipsw/launchd_prune.cpp
     src/kern/ipc.cpp
     src/kern/iokit.cpp
     src/kern/vfs.cpp
@@ -30,6 +31,7 @@ set(CORE_SOURCES
     src/watch/watch_hid.cpp
     src/watch/watch_session.cpp
     src/gfx/surface.cpp
+    src/gfx/gpu_accelerator.cpp
     src/vm/macos_vm.cpp
 )
 

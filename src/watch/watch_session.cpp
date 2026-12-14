@@ -1,5 +1,6 @@
 #include "watch/watch_session.h"
 #include "common/log.h"
+#include "ipsw/launchd_prune.h"
 #include "loader/shared_cache.h"
 
 #include <filesystem>
@@ -44,15 +45,18 @@ bool WatchSession::initialize_runtime(const std::string& profile_override, std::
     hid_.set_on_wrist(true);
     hid_.bind_to_iokit(kernel_->iokit());
 
-    // 3. Allocate primary display IOSurface (e.g. 396x484 for Series 9, 1170x2532 for iPhone, 1440x900 for Mac)
+    // 3. Allocate primary display IOSurface and bind IOAcceleratorES + IOMobileFramebuffer
     auto fb = surfaces_.create_surface(prof.screen_w, prof.screen_h);
     primary_surface_id_ = fb->id;
+    gpu_ = std::make_unique<gfx::GpuAccelerator>(surfaces_, primary_surface_id_, prof);
+    gpu_->bind_to_iokit(kernel_->iokit());
 
-    // 4. If real extracted binary + dyld_shared_cache exist in rootfs, map shared cache and launch!
-    std::string host_bin = kernel_->vfs().resolve_path(layout_.carousel_path, false);
-    if (!layout_.carousel_path.empty() && std::filesystem::exists(host_bin)) {
+    // 4. Launch ordered iDroid-style daemon sequence (notifyd -> cfprefsd -> backboardd -> SpringBoard/Carousel/Finder)
+    for (const auto& guest_bin : ipsw::daemon_boot_sequence(prof.os_family)) {
+        std::string host_bin = kernel_->vfs().resolve_path(guest_bin, false);
+        if (!std::filesystem::exists(host_bin)) continue;
         std::string spawn_err;
-        auto task = kernel_->spawn_file(layout_.carousel_path, {layout_.carousel_path}, {}, &spawn_err);
+        auto task = kernel_->spawn_file(guest_bin, {guest_bin}, {}, &spawn_err);
         if (task) {
             std::string host_cache = kernel_->vfs().resolve_path(layout_.shared_cache_path, false);
             if (std::filesystem::exists(host_cache)) {
@@ -63,8 +67,6 @@ bool WatchSession::initialize_runtime(const std::string& profile_override, std::
             std::thread([k = kernel_.get(), t = task]() {
                 k->run_task_blocking(*t);
             }).detach();
-        } else {
-            CINNA_LOGW("watch_session", "Could not spawn %s: %s", layout_.carousel_path.c_str(), spawn_err.c_str());
         }
     }
 

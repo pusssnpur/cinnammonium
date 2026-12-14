@@ -1,4 +1,5 @@
 #include "ipsw/ipsw_extractor.h"
+#include "ipsw/launchd_prune.h"
 #include "common/log.h"
 
 #include <algorithm>
@@ -301,6 +302,10 @@ bool IpswExtractor::prepare_rootfs(const ExtractOptions& opts, BootLayout& out, 
             << "  <key>CSLWristDetectEnabled</key><false/>\n"
             << "</dict></plist>\n";
     }
+
+    // Write iDroid-style launchd disabled.plist so absent SEP/hardware daemons don't hang boot
+    auto prof = profile::detect_from_rootfs(root.string());
+    write_launchd_disabled_plist(overlay.string(), prof);
 
     out.manifest = manifest;
     out.rootfs_dir = root.string();

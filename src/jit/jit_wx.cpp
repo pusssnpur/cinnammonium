@@ -113,7 +113,7 @@ void JitWxManager::release(JitRegion& region) {
 
 void JitWxManager::write_begin(JitRegion& region, void* addr, size_t len) {
     if (region.mode == WxMode::MapJit) {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && defined(__aarch64__)
         pthread_jit_write_protect_np(0);
 #endif
     } else if (region.mode == WxMode::Flip) {
@@ -123,7 +123,7 @@ void JitWxManager::write_begin(JitRegion& region, void* addr, size_t len) {
 
 void JitWxManager::write_end(JitRegion& region, void* addr, size_t len) {
     if (region.mode == WxMode::MapJit) {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && defined(__aarch64__)
         pthread_jit_write_protect_np(1);
 #endif
     } else if (region.mode == WxMode::Flip) {

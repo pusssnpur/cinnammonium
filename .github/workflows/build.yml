@@ -34,13 +34,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Build Tools (Ninja & XcodeGen)
-        run: brew install ninja xcodegen
+      - name: Install Prebuilt XcodeGen
+        run: |
+          curl -sSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
+          sudo cp /tmp/xcodegen/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          xcodegen --version
 
       - name: Cross-Compile libcinnammonium_core.a for iOS arm64
         run: |
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          cmake -B build-ios -G Ninja \
+          cmake -B build-ios -G "Unix Makefiles" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT="${SDK_PATH}" \
@@ -48,7 +52,7 @@ jobs:
             -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
             -DCINNAMONIUM_IOS_TARGET=ON \
             -DCINNAMONIUM_BUILD_TESTS=OFF
-          cmake --build build-ios
+          cmake --build build-ios -j$(sysctl -n hw.ncpu)
           ls -lh build-ios/libcinnammonium_core.a
 
       - name: Generate Xcode Project

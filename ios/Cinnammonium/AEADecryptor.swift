@@ -1,5 +1,6 @@
 import Foundation
 import AppleArchive
+import CryptoKit
 import System
 
 /// Real Apple Encrypted Archive (.dmg.aea) decryptor using iOS's built-in AppleArchive.framework.
@@ -38,7 +39,7 @@ enum AEADecryptor {
         }
         defer { try? readStream.close() }
 
-        guard let ctx = AEAContext(encryptedArchive: readStream) else {
+        guard let ctx = ArchiveEncryptionContext(from: readStream) else {
             throw AEAError.openFailed("Not a valid AEA1 archive")
         }
 
@@ -46,17 +47,14 @@ enum AEADecryptor {
         if let b64 = userKeyBase64?.trimmingCharacters(in: .whitespacesAndNewlines),
            !b64.isEmpty,
            let keyData = Data(base64Encoded: b64) {
-            try ctx.setSymmetricKey(keyData)
+            try ctx.setSymmetricKey(SymmetricKey(data: keyData))
         } else if let keyURL = extractFcsKeyURL(from: ctx.authData) {
             // 2. Fetch Apple's FCS key from com.apple.wkms.fcs-key-url
             progress?("Fetching Apple FCS decryption key...", 0.35)
             let (keyData, resp) = try await URLSession.shared.data(from: keyURL)
             if let http = resp as? HTTPURLResponse, http.statusCode == 200, !keyData.isEmpty {
-                if let rawKey = parseFcsKeyPayload(keyData) {
-                    try ctx.setSymmetricKey(rawKey)
-                } else {
-                    try ctx.setSymmetricKey(keyData)
-                }
+                let rawKey = parseFcsKeyPayload(keyData) ?? keyData
+                try ctx.setSymmetricKey(SymmetricKey(data: rawKey))
             } else {
                 throw AEAError.missingKey("Apple key server returned HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0). Enter AEA key in Settings.")
             }

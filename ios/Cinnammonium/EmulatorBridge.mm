@@ -1,0 +1,185 @@
+#import "EmulatorBridge.h"
+#import <UIKit/UIKit.h>
+
+#include "gfx/metal_bridge.h"
+#include "gfx/surface.h"
+#include "kern/kernel.h"
+#include "profile/profile.h"
+#include "vm/macos_vm.h"
+#include "watch/watch_session.h"
+
+#include <memory>
+
+@implementation CinnaProfileInfo
+@end
+
+@implementation CinnaEmulatorBridge {
+    std::unique_ptr<cinna::watch::WatchSession> _watchSession;
+    std::unique_ptr<cinna::kern::Kernel> _kernel;
+    std::unique_ptr<cinna::vm::MacOsVm> _macVm;
+    std::unique_ptr<cinna::gfx::SurfaceManager> _surfaces;
+    std::unique_ptr<cinna::gfx::MetalBridge> _metal;
+}
+
++ (NSArray<CinnaProfileInfo *> *)availableProfiles {
+    NSMutableArray<CinnaProfileInfo *> *out = [NSMutableArray array];
+    for (const auto &p : cinna::profile::all_profiles()) {
+        CinnaProfileInfo *info = [[CinnaProfileInfo alloc] init];
+        info.profileId = [NSString stringWithUTF8String:p.id.c_str()];
+        info.osFamily = [NSString stringWithUTF8String:cinna::os_family_name(p.os_family)];
+        info.arch = [NSString stringWithUTF8String:cinna::guest_arch_name(p.arch)];
+        info.hwMachine = [NSString stringWithUTF8String:p.hw_machine.c_str()];
+        info.screenWidth = p.screen_w;
+        info.screenHeight = p.screen_h;
+        info.isFullSystemVM = (p.default_mode == cinna::ExecutionMode::FullSystemVM);
+        [out addObject:info];
+    }
+    return out;
+}
+
+- (void)wireWatchTapticAndMetal:(nullable CAMetalLayer *)layer {
+    _metal = std::make_unique<cinna::gfx::MetalBridge>();
+    if (layer && _watchSession) {
+        _metal->attach_layer((__bridge void *)layer);
+        _watchSession->surfaces().set_frame_callback([this](const cinna::gfx::Surface &s) {
+            if (_metal) _metal->present_surface(s);
+        });
+    }
+    if (_watchSession) {
+        _watchSession->hid().set_haptic_callback([](uint32_t /*pattern*/, float intensity) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UIImpactFeedbackStyle style = intensity > 0.7f
+                    ? UIImpactFeedbackStyleMedium : UIImpactFeedbackStyleLight;
+                UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:style];
+                [gen impactOccurredWithIntensity:intensity];
+            });
+        });
+    }
+}
+
+- (BOOL)bootWatchIpsw:(NSString *)ipswPath
+              workDir:(NSString *)workDir
+           metalLayer:(nullable CAMetalLayer *)layer
+             progress:(nullable void (^)(NSString *stage, float progress))progress
+                error:(NSError * _Nullable * _Nullable)error {
+    [self stop];
+    _watchSession = std::make_unique<cinna::watch::WatchSession>();
+
+    std::string err;
+    auto cb = [progress](const std::string &stage, float p) {
+        if (!progress) return;
+        NSString *s = [NSString stringWithUTF8String:stage.c_str()];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            progress(s, p);
+        });
+    };
+
+    if (!_watchSession->boot_from_ipsw(ipswPath.UTF8String, workDir.UTF8String, cb, &err)) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"Cinnammonium"
+                                         code:2
+                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:err.c_str()]}];
+        }
+        _watchSession.reset();
+        return NO;
+    }
+
+    [self wireWatchTapticAndMetal:layer];
+    return YES;
+}
+
+- (BOOL)bootProfile:(NSString *)profileId
+             rootfs:(NSString *)rootfsPath
+            overlay:(NSString *)overlayPath
+         metalLayer:(nullable CAMetalLayer *)layer
+              error:(NSError * _Nullable * _Nullable)error {
+    [self stop];
+    std::string pid = profileId ? profileId.UTF8String : "";
+    std::string root = rootfsPath ? rootfsPath.UTF8String : "";
+    std::string ov = overlayPath ? overlayPath.UTF8String : "";
+
+    auto prof = cinna::profile::detect_from_rootfs(root, pid);
+
+    if (prof.os_family == cinna::OsFamily::watchOS) {
+        _watchSession = std::make_unique<cinna::watch::WatchSession>();
+        std::string err;
+        if (!_watchSession->boot_from_rootfs(root, pid, &err)) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"Cinnammonium"
+                                             code:3
+                                         userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:err.c_str()]}];
+            }
+            _watchSession.reset();
+            return NO;
+        }
+        [self wireWatchTapticAndMetal:layer];
+        return YES;
+    }
+
+    _surfaces = std::make_unique<cinna::gfx::SurfaceManager>();
+    _metal = std::make_unique<cinna::gfx::MetalBridge>();
+    if (layer) {
+        _metal->attach_layer((__bridge void *)layer);
+        _surfaces->set_frame_callback([this](const cinna::gfx::Surface &s) {
+            if (_metal) _metal->present_surface(s);
+        });
+    }
+
+    if (prof.default_mode == cinna::ExecutionMode::FullSystemVM) {
+        _macVm = std::make_unique<cinna::vm::MacOsVm>(prof);
+        cinna::vm::MacOsVmConfig cfg;
+        cfg.ram_mb = prof.physmem_mb;
+        cfg.ncpu = prof.ncpu;
+        std::string err;
+        if (!_macVm->configure(cfg, &err)) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"Cinnammonium"
+                                             code:1
+                                         userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:err.c_str()]}];
+            }
+            return NO;
+        }
+        return YES;
+    }
+
+    _kernel = std::make_unique<cinna::kern::Kernel>(prof);
+    _kernel->vfs().set_roots(root, ov);
+    return YES;
+}
+
+- (void)sendTouchX:(float)normX y:(float)normY pressure:(float)pressure phase:(uint8_t)phase {
+    if (_watchSession) {
+        _watchSession->hid().push_touch(normX, normY, pressure,
+                                        static_cast<cinna::watch::TouchPhase>(phase));
+    }
+}
+
+- (void)sendDigitalCrownScroll:(float)deltaDetents {
+    if (_watchSession) _watchSession->hid().push_crown_scroll(deltaDetents);
+}
+
+- (void)sendCrownButton:(BOOL)pressed {
+    if (_watchSession) _watchSession->hid().push_crown_button(pressed);
+}
+
+- (void)sendSideButton:(BOOL)pressed {
+    if (_watchSession) _watchSession->hid().push_side_button(pressed);
+}
+
+- (void)sendActionButton:(BOOL)pressed {
+    if (_watchSession) _watchSession->hid().push_action_button(pressed);
+}
+
+- (void)setWristDetected:(BOOL)onWrist {
+    if (_watchSession) _watchSession->hid().set_on_wrist(onWrist);
+}
+
+- (void)stop {
+    _watchSession.reset();
+    _kernel.reset();
+    _macVm.reset();
+    _surfaces.reset();
+    _metal.reset();
+}
+
+@end

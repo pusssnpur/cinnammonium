@@ -1,0 +1,10 @@
+build/
+build-ios/
+.DS_Store
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.ipa
+*.ipsw
+*.dmg
+*.aea
+/tmp/

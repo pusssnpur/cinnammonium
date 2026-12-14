@@ -1,0 +1,61 @@
+cmake_minimum_required(VERSION 3.20)
+project(cinnammonium VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
+option(CINNAMONIUM_BUILD_TESTS "Build Cinnammonium unit and integration tests" ON)
+option(CINNAMONIUM_ENABLE_DYNARMIC "Link external Dynarmic JIT when available" OFF)
+option(CINNAMONIUM_IOS_TARGET "Build static library for iOS host app" OFF)
+
+set(CORE_SOURCES
+    src/common/log.cpp
+    src/profile/profile.cpp
+    src/mem/soft_mmu.cpp
+    src/jit/jit_wx.cpp
+    src/jit/arm64_jit.cpp
+    src/jit/arm32_jit.cpp
+    src/loader/macho.cpp
+    src/loader/watchos_patcher.cpp
+    src/ipsw/ipsw_extractor.cpp
+    src/kern/ipc.cpp
+    src/kern/iokit.cpp
+    src/kern/vfs.cpp
+    src/kern/syscalls.cpp
+    src/kern/kernel.cpp
+    src/watch/nano_registry.cpp
+    src/watch/watch_hid.cpp
+    src/watch/watch_session.cpp
+    src/gfx/surface.cpp
+    src/vm/macos_vm.cpp
+)
+
+add_library(cinnammonium_core STATIC ${CORE_SOURCES})
+target_include_directories(cinnammonium_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_options(cinnammonium_core PRIVATE
+    -Wall -Wextra -Wno-unused-parameter
+)
+
+if(APPLE)
+    find_package(Threads REQUIRED)
+    target_link_libraries(cinnammonium_core PUBLIC Threads::Threads)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(cinnammonium_core PUBLIC Threads::Threads dl)
+endif()
+
+if(NOT CINNAMONIUM_IOS_TARGET)
+    add_executable(cinnammonium src/main.cpp)
+    target_link_libraries(cinnammonium PRIVATE cinnammonium_core)
+endif()
+
+if(CINNAMONIUM_BUILD_TESTS AND NOT CINNAMONIUM_IOS_TARGET)
+    enable_testing()
+    add_executable(cinnammonium_tests tests/test_emulator.cpp)
+    target_link_libraries(cinnammonium_tests PRIVATE cinnammonium_core)
+    add_test(NAME cinnammonium_unit_tests COMMAND cinnammonium_tests)
+endif()

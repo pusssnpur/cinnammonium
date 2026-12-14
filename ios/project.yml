@@ -1,0 +1,51 @@
+name: Cinnammonium
+options:
+  bundleIdPrefix: dev.cinnammonium
+  deploymentTarget:
+    iOS: "17.0"
+
+targets:
+  Cinnammonium:
+    type: application
+    platform: iOS
+    sources:
+      - path: Cinnammonium
+      - path: ../src/gfx/metal_bridge.mm
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.cinnammonium.app
+        SWIFT_VERSION: "5.9"
+        CLANG_CXX_LANGUAGE_STANDARD: c++20
+        HEADER_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../src"
+        OTHER_LDFLAGS:
+          - "-lcinnammonium_core"
+        LIBRARY_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../build-ios"
+        SWIFT_OBJC_BRIDGING_HEADER: Cinnammonium/EmulatorBridge.h
+    dependencies:
+      - target: CinnammoniumJITHelper
+        embed: true
+    info:
+      path: Cinnammonium/Info.plist
+      properties:
+        CFBundleDisplayName: Cinnammonium
+        UILaunchScreen: {}
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+
+  CinnammoniumJITHelper:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: JITHelper
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.cinnammonium.app.jithelper
+        SWIFT_VERSION: "5.9"
+    info:
+      path: JITHelper/Info.plist
+      properties:
+        CFBundleDisplayName: CinnammoniumJITHelper
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.extensionkit.generic

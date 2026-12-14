@@ -16,24 +16,30 @@ NS_ASSUME_NONNULL_BEGIN
 @interface CinnaEmulatorBridge : NSObject
 + (NSArray<CinnaProfileInfo *> *)availableProfiles;
 
-// Boot a real watchOS .ipsw directly on iOS (streaming extraction + NanoRegistry stubs + Metal presenter).
+// JIT & W^X Engine Controls (StikDebug / BreakpointJIT / DualMap / Flip / MAP_JIT)
++ (void)installJitTrapHandler;
+- (BOOL)prewarmJitWithSizeMB:(NSUInteger)sizeMB wxMode:(NSInteger)wxMode;
+- (NSString *)jitStatusSummary;
+- (BOOL)isJitAllocated;
+- (void)setVerboseLogging:(BOOL)enabled;
+
+// Boot a real watchOS/iOS/iPadOS/macOS .ipsw directly on iOS.
 - (BOOL)bootWatchIpsw:(NSString *)ipswPath
               workDir:(NSString *)workDir
            metalLayer:(nullable CAMetalLayer *)layer
              progress:(nullable void (^)(NSString *stage, float progress))progress
                 error:(NSError * _Nullable * _Nullable)error;
 
-// Boot from an already-extracted rootfs (watchOS / iOS / iPadOS / macOS).
+// Boot from an already-extracted rootfs.
 - (BOOL)bootProfile:(NSString *)profileId
              rootfs:(NSString *)rootfsPath
             overlay:(NSString *)overlayPath
          metalLayer:(nullable CAMetalLayer *)layer
               error:(NSError * _Nullable * _Nullable)error;
 
-// Attach or re-attach the live CAMetalLayer presenter once the display view appears.
 - (void)attachMetalLayer:(CAMetalLayer *)layer;
 
-// Virtualized Apple Watch HID inputs (routed to iDroid-style WatchHidHub)
+// Virtualized Apple Watch HID inputs
 - (void)sendTouchX:(float)normX y:(float)normY pressure:(float)pressure phase:(uint8_t)phase;
 - (void)sendDigitalCrownScroll:(float)deltaDetents;
 - (void)sendCrownButton:(BOOL)pressed;

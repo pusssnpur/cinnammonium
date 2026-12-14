@@ -1,8 +1,10 @@
 #import "EmulatorBridge.h"
 #import <UIKit/UIKit.h>
 
+#include "common/log.h"
 #include "gfx/metal_bridge.h"
 #include "gfx/surface.h"
+#include "jit/jit_wx.h"
 #include "kern/kernel.h"
 #include "profile/profile.h"
 #include "vm/macos_vm.h"
@@ -19,6 +21,7 @@
     std::unique_ptr<cinna::vm::MacOsVm> _macVm;
     std::unique_ptr<cinna::gfx::SurfaceManager> _surfaces;
     std::unique_ptr<cinna::gfx::MetalBridge> _metal;
+    cinna::jit::JitRegion _prewarmedJit;
 }
 
 + (NSArray<CinnaProfileInfo *> *)availableProfiles {
@@ -35,6 +38,42 @@
         [out addObject:info];
     }
     return out;
+}
+
++ (void)installJitTrapHandler {
+    cinna::jit::JitWxManager::install_ios_trap_handler();
+}
+
+- (BOOL)prewarmJitWithSizeMB:(NSUInteger)sizeMB wxMode:(NSInteger)wxMode {
+    if (_prewarmedJit.valid()) {
+        return YES;
+    }
+    cinna::jit::JitWxManager::install_ios_trap_handler();
+    cinna::jit::WxMode mode = cinna::jit::WxMode::DualMap;
+    if (wxMode == 1) mode = cinna::jit::WxMode::Flip;
+    else if (wxMode == 2) mode = cinna::jit::WxMode::MapJit;
+
+    _prewarmedJit = cinna::jit::JitWxManager::allocate(
+        static_cast<size_t>(sizeMB) * 1024ULL * 1024ULL, mode);
+    return _prewarmedJit.valid() ? YES : NO;
+}
+
+- (BOOL)isJitAllocated {
+    return _prewarmedJit.valid() ? YES : NO;
+}
+
+- (NSString *)jitStatusSummary {
+    if (_prewarmedJit.valid()) {
+        const char *modeName = "DualMap (iOS 26+ TXM)";
+        if (_prewarmedJit.mode == cinna::jit::WxMode::Flip) modeName = "Flip (mprotect W^X)";
+        else if (_prewarmedJit.mode == cinna::jit::WxMode::MapJit) modeName = "MAP_JIT";
+        return [NSString stringWithFormat:@"Active • %s • %zu MB", modeName, _prewarmedJit.size >> 20];
+    }
+    return @"Standby (Attach StikDebug / JITHelper or tap Prewarm)";
+}
+
+- (void)setVerboseLogging:(BOOL)enabled {
+    cinna::log::set_level(enabled ? cinna::log::Level::Debug : cinna::log::Level::Info);
 }
 
 - (void)wireWatchTapticAndMetal:(nullable CAMetalLayer *)layer {

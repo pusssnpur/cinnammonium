@@ -1,6 +1,7 @@
 #include "jit/jit_wx.h"
 #include "common/log.h"
 
+#include <cstring>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -10,12 +11,29 @@
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #include <pthread.h>
+#include <signal.h>
+#include <sys/ucontext.h>
 #endif
 
 namespace cinna::jit {
 
 #if defined(__APPLE__) && TARGET_OS_IPHONE && defined(__aarch64__)
 extern "C" void* cinna_ios_break_get_jit_mapping(void* addr, size_t size);
+
+static void ios_jit_sigtrap_handler(int /*sig*/, siginfo_t* /*info*/, void* uap) {
+    ucontext_t* uc = static_cast<ucontext_t*>(uap);
+    if (!uc || !uc->uc_mcontext) return;
+    uint64_t pc = uc->uc_mcontext->__ss.__pc;
+    uint32_t insn = 0;
+    if (pc) {
+        std::memcpy(&insn, reinterpret_cast<const void*>(pc), sizeof(insn));
+    }
+    // `brk #0xf00d` = 0xD43E01A0
+    if (insn == 0xD43E01A0u) {
+        uc->uc_mcontext->__ss.__x[0] = 0;
+        uc->uc_mcontext->__ss.__pc = pc + 4;
+    }
+}
 #endif
 
 uint8_t* JitRegion::alloc_rw(size_t bytes, size_t align) {
@@ -28,7 +46,15 @@ uint8_t* JitRegion::alloc_rw(size_t bytes, size_t align) {
 }
 
 void JitWxManager::install_ios_trap_handler() {
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(__APPLE__) && TARGET_OS_IPHONE && defined(__aarch64__)
+    static bool installed = false;
+    if (installed) return;
+    installed = true;
+    struct sigaction sa {};
+    sa.sa_sigaction = ios_jit_sigtrap_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTRAP, &sa, nullptr);
     CINNA_LOGI("jit_wx", "iOS BreakpointJIT SIGTRAP handler armed");
 #endif
 }

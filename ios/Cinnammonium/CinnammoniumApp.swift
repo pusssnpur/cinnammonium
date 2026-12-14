@@ -3,25 +3,65 @@ import UniformTypeIdentifiers
 
 @main
 struct CinnammoniumApp: App {
+    init() {
+        CinnaEmulatorBridge.installJitTrapHandler()
+    }
+
     var body: some Scene {
         WindowGroup {
-            DeviceFamilyPickerView()
+            MainTabView()
         }
     }
 }
 
-// MARK: - Step 1: Select Apple Device Family (Watch, iPhone, iPad, Mac)
+struct MainTabView: View {
+    @StateObject private var downloader = IPSWDownloader()
+    @State private var bridge = CinnaEmulatorBridge()
+
+    var body: some View {
+        TabView {
+            DeviceFamilyPickerView(downloader: downloader, bridge: bridge)
+                .tabItem {
+                    Label("Emulate", systemImage: "applewatch")
+                }
+
+            DownloadsManagerView()
+                .tabItem {
+                    Label("Downloads", systemImage: "arrow.down.circle")
+                }
+
+            SettingsView(bridge: bridge)
+                .tabItem {
+                    Label("Settings", systemImage: "gearshape")
+                }
+        }
+        .tint(.orange)
+    }
+}
+
+// MARK: - Tab 1: Select Apple Device Family (Watch, iPhone, iPad, Mac)
 
 struct DeviceFamilyPickerView: View {
-    @StateObject private var downloader = IPSWDownloader()
+    @ObservedObject var downloader: IPSWDownloader
+    let bridge: CinnaEmulatorBridge
 
     var body: some View {
         NavigationStack {
             List {
+                Section("JIT Engine") {
+                    HStack {
+                        Image(systemName: bridge.isJitAllocated() ? "bolt.fill" : "bolt.slash")
+                            .foregroundStyle(bridge.isJitAllocated() ? .green : .orange)
+                        Text(bridge.jitStatusSummary())
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 Section("Choose Apple Device") {
                     ForEach(AppleDeviceFamily.allCases) { family in
                         NavigationLink {
-                            ModelPickerView(family: family, downloader: downloader)
+                            ModelPickerView(family: family, downloader: downloader, bridge: bridge)
                         } label: {
                             HStack(spacing: 14) {
                                 Image(systemName: family.systemImage)
@@ -51,13 +91,14 @@ struct DeviceFamilyPickerView: View {
 struct ModelPickerView: View {
     let family: AppleDeviceFamily
     @ObservedObject var downloader: IPSWDownloader
+    let bridge: CinnaEmulatorBridge
 
     var body: some View {
         List {
             Section("\(family.rawValue) Models (\(family.osName))") {
                 ForEach(family.models) { model in
                     NavigationLink {
-                        FirmwarePickerView(family: family, model: model, downloader: downloader)
+                        FirmwarePickerView(family: family, model: model, downloader: downloader, bridge: bridge)
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(model.name)
@@ -80,13 +121,12 @@ struct FirmwarePickerView: View {
     let family: AppleDeviceFamily
     let model: AppleDeviceModel
     @ObservedObject var downloader: IPSWDownloader
+    let bridge: CinnaEmulatorBridge
 
-    @State private var bridge = CinnaEmulatorBridge()
     @State private var showLocalImporter = false
     @State private var isPreparing = false
     @State private var prepareStage = ""
     @State private var prepareProgress: Float = 0
-    @State private var activeSessionIpsw: URL?
     @State private var showDisplay = false
     @State private var errorMessage: String?
 
@@ -132,7 +172,7 @@ struct FirmwarePickerView: View {
                 }
             }
 
-            Section("Available \(family.osName) IPSW Builds (ipsw.me)") {
+            Section("Available \(family.osName) Builds (\(family == .watch ? "AppleDB" : "ipsw.me"))") {
                 if downloader.isLoadingList {
                     HStack {
                         ProgressView()
@@ -151,13 +191,22 @@ struct FirmwarePickerView: View {
                                     HStack(spacing: 6) {
                                         Text("\(family.osName) \(fw.version)")
                                             .font(.headline)
-                                        if fw.signed {
+                                        if fw.isSigned {
                                             Text("Signed")
                                                 .font(.caption2.bold())
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 2)
                                                 .background(Color.green.opacity(0.2))
                                                 .foregroundStyle(.green)
+                                                .clipShape(Capsule())
+                                        }
+                                        if let kind = fw.sourceKind {
+                                            Text(kind)
+                                                .font(.caption2)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 2)
+                                                .background(Color.orange.opacity(0.15))
+                                                .foregroundStyle(.orange)
                                                 .clipShape(Capsule())
                                         }
                                     }
@@ -238,7 +287,6 @@ struct FirmwarePickerView: View {
                 )
                 DispatchQueue.main.async {
                     self.isPreparing = false
-                    self.activeSessionIpsw = ipswURL
                     self.showDisplay = true
                 }
             } catch {
@@ -246,6 +294,128 @@ struct FirmwarePickerView: View {
                     self.isPreparing = false
                     self.errorMessage = "Prepare failed: \(error.localizedDescription)"
                 }
+            }
+        }
+    }
+}
+
+// MARK: - Tab 2: Downloaded IPSWs Manager
+
+struct DownloadsManagerView: View {
+    @State private var files: [URL] = []
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if files.isEmpty {
+                    Text("No IPSWs downloaded yet. Select a device in the Emulate tab to download from Apple CDN.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(files, id: \.self) { url in
+                        let sz = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(url.lastPathComponent)
+                                    .font(.subheadline.bold())
+                                Text(ByteCountFormatter.string(fromByteCount: Int64(sz), countStyle: .file))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                    }
+                    .onDelete { offsets in
+                        for idx in offsets {
+                            try? FileManager.default.removeItem(at: files[idx])
+                        }
+                        files = IPSWDownloader.listDownloadedIpswFiles()
+                    }
+                }
+            }
+            .navigationTitle("Downloads")
+            .onAppear {
+                files = IPSWDownloader.listDownloadedIpswFiles()
+            }
+        }
+    }
+}
+
+// MARK: - Tab 3: Settings & JIT Controls
+
+struct SettingsView: View {
+    let bridge: CinnaEmulatorBridge
+
+    @AppStorage("jitSizeMB") private var jitSizeMB: Int = 256
+    @AppStorage("wxMode") private var wxMode: Int = 0
+    @AppStorage("guestRamMB") private var guestRamMB: Int = 2048
+    @AppStorage("cpuCores") private var cpuCores: Int = 2
+    @AppStorage("wristDetect") private var wristDetect: Bool = true
+    @AppStorage("verboseLogging") private var verboseLogging: Bool = false
+    @AppStorage("aeaKey") private var aeaKey: String = ""
+
+    @State private var jitStatus: String = ""
+    @State private var cacheMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("JIT & W^X Engine") {
+                    HStack {
+                        Text("Status")
+                        Spacer()
+                        Text(jitStatus.isEmpty ? bridge.jitStatusSummary() : jitStatus)
+                            .font(.caption)
+                            .foregroundStyle(bridge.isJitAllocated() ? .green : .secondary)
+                    }
+
+                    Picker("W^X Mode", selection: $wxMode) {
+                        Text("DualMap (iOS 26+ TXM / StikDebug)").tag(0)
+                        Text("Flip (A15+ pre-iOS 26)").tag(1)
+                        Text("MAP_JIT (TrollStore / Jailbreak)").tag(2)
+                    }
+
+                    Stepper("JIT Pool: \(jitSizeMB) MB", value: $jitSizeMB, in: 64...1024, step: 64)
+
+                    Button("Prewarm / Test JIT Now") {
+                        let ok = bridge.prewarmJit(withSizeMB: UInt(jitSizeMB), wxMode: wxMode)
+                        jitStatus = ok ? bridge.jitStatusSummary() : "Failed (attach StikDebug / LocalDevVPN first)"
+                    }
+                }
+
+                Section("Hardware & Memory") {
+                    Stepper("Guest RAM: \(guestRamMB) MB", value: $guestRamMB, in: 512...8192, step: 512)
+                    Stepper("CPU Cores: \(cpuCores)", value: $cpuCores, in: 1...6)
+                    Toggle("Watch Wrist Detection (Unlocked)", isOn: $wristDetect)
+                }
+
+                Section("Firmware & Diagnostics") {
+                    SecureField("Optional AEA Decryption Key (base64)", text: $aeaKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Toggle("Verbose Kernel & Syscall Logging", isOn: $verboseLogging)
+                        .onChange(of: verboseLogging) { _, val in
+                            bridge.setVerboseLogging(val)
+                        }
+
+                    Button("Clear Extracted Rootfs Cache", role: .destructive) {
+                        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+                        let bootDir = docs.appendingPathComponent("boot")
+                        try? FileManager.default.removeItem(at: bootDir)
+                        cacheMessage = "Cleared extracted rootfs cache."
+                    }
+
+                    if let msg = cacheMessage {
+                        Text(msg)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("Settings")
+            .onAppear {
+                jitStatus = bridge.jitStatusSummary()
             }
         }
     }
@@ -339,7 +509,7 @@ struct LiveEmulatorDisplayView: View {
                     .padding()
             }
 
-            Text("\(model.name) (\(family.osName)) — Running with JIT & Metal")
+            Text("\(model.name) (\(family.osName)) — \(bridge.jitStatusSummary())")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }

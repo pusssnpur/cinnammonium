@@ -72,21 +72,44 @@ struct IpswFirmware: Identifiable, Decodable, Hashable {
     let version: String
     let buildid: String
     let url: String
-    let filesize: Int64
-    let signed: Bool
+    let filesize: Int64?
+    let signed: Bool?
+    var sourceKind: String? = "IPSW"
 
-    var id: String { "\(identifier)-\(buildid)" }
+    var id: String { "\(identifier)-\(buildid)-\(sourceKind ?? "IPSW")" }
+    var isSigned: Bool { signed ?? false }
 
     var formattedSize: String {
-        ByteCountFormatter.string(fromByteCount: filesize, countStyle: .file)
+        guard let sz = filesize, sz > 0 else { return "Apple CDN" }
+        return ByteCountFormatter.string(fromByteCount: sz, countStyle: .file)
     }
 }
 
 private struct IpswDeviceResponse: Decodable {
-    let firmwares: [IpswFirmware]
+    let firmwares: [IpswFirmware]?
 }
 
-/// Real ipsw.me v4 API client and disk-streaming IPSW downloader.
+// AppleDB v2 JSON schema (used for Apple Watch IPSWs since ipsw.me omits Watch7,x)
+private struct AppleDbBuild: Decodable {
+    let version: String?
+    let build: String?
+    let deviceMap: [String]?
+    let sources: [AppleDbSource]?
+}
+
+private struct AppleDbSource: Decodable {
+    let type: String?
+    let deviceMap: [String]?
+    let size: Int64?
+    let links: [AppleDbLink]?
+}
+
+private struct AppleDbLink: Decodable {
+    let url: String?
+    let active: Bool?
+}
+
+/// Real ipsw.me v4 + AppleDB API client and disk-streaming IPSW downloader.
 /// Uses URLSessionDownloadTask so multi-GB Apple IPSWs stream straight to disk (zero RAM spike / Jetsam-safe).
 final class IPSWDownloader: NSObject, ObservableObject, URLSessionDownloadDelegate {
     @Published var firmwares: [IpswFirmware] = []
@@ -126,7 +149,14 @@ final class IPSWDownloader: NSObject, ObservableObject, URLSessionDownloadDelega
         FileManager.default.fileExists(atPath: localPath(for: fw).path)
     }
 
-    /// Queries https://api.ipsw.me/v4/device/<identifier>?type=ipsw (with OTA fallback for Watch models).
+    static func listDownloadedIpswFiles() -> [URL] {
+        let fm = FileManager.default
+        let items = (try? fm.contentsOfDirectory(at: ipswDirectory, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        return items.filter { $0.pathExtension.lowercased() == "ipsw" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    /// Queries ipsw.me v4 for iPhone/iPad/Mac, and AppleDB for Apple Watch (or as fallback).
     @MainActor
     func fetchFirmwares(for model: AppleDeviceModel) async {
         isLoadingList = true
@@ -134,22 +164,26 @@ final class IPSWDownloader: NSObject, ObservableObject, URLSessionDownloadDelega
         firmwares = []
 
         do {
-            var list = try await queryApi(identifier: model.identifier, type: "ipsw")
-            if list.isEmpty && model.identifier.hasPrefix("Watch") {
-                // Some Apple Watch builds are published primarily as OTAs on ipsw.me
-                list = try await queryApi(identifier: model.identifier, type: "ota")
+            var list: [IpswFirmware] = []
+            if model.identifier.hasPrefix("Watch") {
+                list = try await queryAppleDbWatch(identifier: model.identifier)
+            } else {
+                list = try await queryIpswMe(identifier: model.identifier, type: "ipsw")
+                if list.isEmpty {
+                    list = try await queryAppleDbWatch(identifier: model.identifier)
+                }
             }
             self.firmwares = list
             if list.isEmpty {
-                self.listError = "No IPSW/OTA builds returned by ipsw.me for \(model.identifier)."
+                self.listError = "No IPSW builds found for \(model.identifier). You can still import a local .ipsw below."
             }
         } catch {
-            self.listError = "Failed to fetch firmware list: \(error.localizedDescription)"
+            self.listError = "Firmware lookup error: \(error.localizedDescription)"
         }
         isLoadingList = false
     }
 
-    private func queryApi(identifier: String, type: String) async throws -> [IpswFirmware] {
+    private func queryIpswMe(identifier: String, type: String) async throws -> [IpswFirmware] {
         guard let url = URL(string: "https://api.ipsw.me/v4/device/\(identifier)?type=\(type)") else {
             return []
         }
@@ -159,8 +193,70 @@ final class IPSWDownloader: NSObject, ObservableObject, URLSessionDownloadDelega
         if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
             return []
         }
+        // ipsw.me returns plain-text "An error occurred." with HTTP 200 for Watch7,x; guard before decoding.
+        let trimmed = String(data: data.prefix(16), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard trimmed.hasPrefix("{") else {
+            return []
+        }
         let decoded = try JSONDecoder().decode(IpswDeviceResponse.self, from: data)
-        return decoded.firmwares.filter { !$0.url.isEmpty }
+        return (decoded.firmwares ?? []).filter { !$0.url.isEmpty }
+    }
+
+    private func queryAppleDbWatch(identifier: String) async throws -> [IpswFirmware] {
+        guard let idxURL = URL(string: "https://api.appledb.dev/ios/index.json") else { return [] }
+        let (idxData, idxResp) = try await URLSession.shared.data(from: idxURL)
+        if let http = idxResp as? HTTPURLResponse, http.statusCode != 200 { return [] }
+        let keys = try JSONDecoder().decode([String].self, from: idxData)
+
+        let prefix: String
+        if identifier.hasPrefix("Watch") { prefix = "watchOS;" }
+        else if identifier.hasPrefix("Mac") { prefix = "macOS;" }
+        else if identifier.hasPrefix("iPad") { prefix = "iPadOS;" }
+        else { prefix = "iOS;" }
+
+        // Take the most recent 12 builds matching the OS prefix (exclude beta/RC duplicates if desired, keep RC/release)
+        let recentKeys = Array(keys.filter { $0.hasPrefix(prefix) && !$0.contains("beta") }.suffix(12).reversed())
+
+        return await withTaskGroup(of: IpswFirmware?.self) { group in
+            for key in recentKeys {
+                group.addTask {
+                    let encoded = key.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? key
+                    guard let buildURL = URL(string: "https://api.appledb.dev/ios/\(encoded).json") else { return nil }
+                    guard let (bData, bResp) = try? await URLSession.shared.data(from: buildURL),
+                          let http = bResp as? HTTPURLResponse, http.statusCode == 200,
+                          let build = try? JSONDecoder().decode(AppleDbBuild.self, from: bData) else {
+                        return nil
+                    }
+                    guard let sources = build.sources else { return nil }
+                    // Prefer IPSW first, then OTA
+                    let matching = sources.first { src in
+                        (src.type == "ipsw") && (src.deviceMap?.contains(identifier) ?? false) && !(src.links?.isEmpty ?? true)
+                    } ?? sources.first { src in
+                        (src.type == "ota") && (src.deviceMap?.contains(identifier) ?? false) && !(src.links?.isEmpty ?? true)
+                    }
+                    guard let src = matching,
+                          let link = src.links?.first(where: { !($0.url ?? "").isEmpty }),
+                          let dlURL = link.url else {
+                        return nil
+                    }
+                    return IpswFirmware(
+                        identifier: identifier,
+                        version: build.version ?? "Unknown",
+                        buildid: build.build ?? key,
+                        url: dlURL,
+                        filesize: src.size,
+                        signed: link.active ?? true,
+                        sourceKind: (src.type ?? "ipsw").uppercased()
+                    )
+                }
+            }
+
+            var results: [IpswFirmware] = []
+            for await item in group {
+                if let fw = item { results.append(fw) }
+            }
+            return results.sorted { $0.version.compare($1.version, options: .numeric) == .orderedDescending }
+        }
     }
 
     func startDownload(_ fw: IpswFirmware, completion: @escaping (Result<URL, Error>) -> Void) {
@@ -180,7 +276,7 @@ final class IPSWDownloader: NSObject, ObservableObject, URLSessionDownloadDelega
             self.activeFirmware = fw
             self.downloadProgress = 0
             self.bytesWritten = 0
-            self.totalBytes = fw.filesize
+            self.totalBytes = fw.filesize ?? 0
             self.downloadError = nil
         }
 

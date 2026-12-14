@@ -41,8 +41,9 @@
     _metal = std::make_unique<cinna::gfx::MetalBridge>();
     if (layer && _watchSession) {
         _metal->attach_layer((__bridge void *)layer);
-        _watchSession->surfaces().set_frame_callback([this](const cinna::gfx::Surface &s) {
-            if (_metal) _metal->present_surface(s);
+        cinna::gfx::MetalBridge *metal = _metal.get();
+        _watchSession->surfaces().set_frame_callback([metal](const cinna::gfx::Surface &s) {
+            if (metal) metal->present_surface(s);
         });
     }
     if (_watchSession) {
@@ -120,8 +121,9 @@
     _metal = std::make_unique<cinna::gfx::MetalBridge>();
     if (layer) {
         _metal->attach_layer((__bridge void *)layer);
-        _surfaces->set_frame_callback([this](const cinna::gfx::Surface &s) {
-            if (_metal) _metal->present_surface(s);
+        cinna::gfx::MetalBridge *metal = _metal.get();
+        _surfaces->set_frame_callback([metal](const cinna::gfx::Surface &s) {
+            if (metal) metal->present_surface(s);
         });
     }
 

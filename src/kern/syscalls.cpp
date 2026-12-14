@@ -3,6 +3,9 @@
 
 #include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <random>
+#include <thread>
 #include <vector>
 
 namespace cinna::kern::syscalls {
@@ -29,7 +32,7 @@ void set_ret_err(jit::Cpu& cpu, uint64_t err) {
 
 uint64_t apple_mach_ticks() {
     auto ns = std::chrono::steady_clock::now().time_since_epoch().count();
-    return static_cast<uint64_t>(ns) * 24 / 1000; // 24 MHz Apple Silicon timebase
+    return static_cast<uint64_t>(ns) * 24 / 1000;
 }
 
 bool handle_sysctl_by_name(Kernel& k, Task& task, const std::string& name,
@@ -41,7 +44,7 @@ bool handle_sysctl_by_name(Kernel& k, Task& task, const std::string& name,
     bool is_u32 = false;
     bool is_u64 = false;
 
-    if (name == "hw.machine") { str_val = p.hw_machine; is_str = true; }
+    if (name == "hw.machine" || name == "hw.product") { str_val = p.hw_machine; is_str = true; }
     else if (name == "hw.model" || name == "hw.target") { str_val = p.hw_model; is_str = true; }
     else if (name == "hw.targettype") { str_val = p.target_type; is_str = true; }
     else if (name == "kern.osversion") { str_val = p.os_build; is_str = true; }
@@ -49,12 +52,15 @@ bool handle_sysctl_by_name(Kernel& k, Task& task, const std::string& name,
     else if (name == "kern.osrelease") { str_val = p.os_release; is_str = true; }
     else if (name == "kern.version") { str_val = p.kern_version; is_str = true; }
     else if (name == "kern.hostname") { str_val = p.hostname; is_str = true; }
-    else if (name == "hw.ncpu" || name == "hw.activecpu" || name == "hw.logicalcpu") {
+    else if (name == "kern.ostype") { str_val = "Darwin"; is_str = true; }
+    else if (name == "hw.ncpu" || name == "hw.activecpu" || name == "hw.logicalcpu" || name == "hw.physicalcpu") {
         int_val = p.ncpu; is_u32 = true;
-    } else if (name == "hw.pagesize") {
+    } else if (name == "hw.pagesize" || name == "vm.pagesize") {
         int_val = p.page_size; is_u32 = true;
     } else if (name == "hw.memsize") {
         int_val = static_cast<uint64_t>(p.physmem_mb) * 1024ULL * 1024ULL; is_u64 = true;
+    } else if (name == "hw.arm64" || name == "hw.optional.arm64") {
+        int_val = is_64bit_isa(task.arch) ? 1 : 0; is_u32 = true;
     } else {
         return false;
     }
@@ -91,8 +97,8 @@ void dispatch(Kernel& k, Task& task, Thread& thread, uint32_t svc_imm) {
     (void)svc_imm;
     auto& cpu = *thread.cpu;
     const bool a64 = is_64bit_isa(task.arch);
+    const bool ptr64 = a64 && !is_ilp32(task.arch);
 
-    // On arm64, syscall number is in x16; on arm32, r12.
     int32_t num = static_cast<int32_t>(cpu.get_reg(a64 ? 16 : 12));
     uint64_t a0 = cpu.get_reg(0);
     uint64_t a1 = cpu.get_reg(1);
@@ -114,22 +120,63 @@ void dispatch(Kernel& k, Task& task, Thread& thread, uint32_t svc_imm) {
             case kMachHostSelf:
                 cpu.set_reg(0, task.host_port_name);
                 return;
-            case kMachThreadSelf: {
-                uint32_t name = task.ports.insert_send(thread.self_port);
-                cpu.set_reg(0, name);
+            case kMachThreadSelf:
+                cpu.set_reg(0, task.ports.insert_send(thread.self_port));
                 return;
-            }
             case kMachReplyPort: {
                 auto p = k.ipc().create_port("reply");
                 p->receiver = &task;
-                uint32_t name = task.ports.allocate_receive(p);
-                cpu.set_reg(0, name);
+                cpu.set_reg(0, task.ports.allocate_receive(p));
                 return;
             }
+            case kMachVmAllocateTrap: {
+                // (target, addr_out*, size, flags)
+                uint64_t len = a2;
+                uint64_t hint = ptr64 ? 0x100000000ULL : 0x10000000ULL;
+                uint64_t va = task.mmu->find_free(len, hint);
+                if (!va || !task.mmu->map(va, len, mem::PROT_R | mem::PROT_W)) {
+                    cpu.set_reg(0, static_cast<uint64_t>(ipc::kKernInvalidAddress));
+                    return;
+                }
+                if (ptr64) task.mmu->w64(a1, va);
+                else       task.mmu->w32(a1, static_cast<uint32_t>(va));
+                cpu.set_reg(0, ipc::kKernSuccess);
+                return;
+            }
+            case kMachVmDeallocateTrap: {
+                if (task.mmu->unmap(a1, a2)) cpu.invalidate(a1, a2);
+                cpu.set_reg(0, ipc::kKernSuccess);
+                return;
+            }
+            case kMachVmProtectTrap:
+                task.mmu->protect(a1, a2, static_cast<uint8_t>(a4 & 0x7));
+                cpu.set_reg(0, ipc::kKernSuccess);
+                return;
+            case kMachPortAllocateTrap: {
+                auto p = k.ipc().create_port("user_port");
+                p->receiver = &task;
+                uint32_t name = task.ports.allocate_receive(p);
+                task.mmu->w32(a2, name);
+                cpu.set_reg(0, ipc::kKernSuccess);
+                return;
+            }
+            case kMachPortDeallocateTrap:
+                task.ports.deallocate(static_cast<uint32_t>(a1));
+                cpu.set_reg(0, ipc::kKernSuccess);
+                return;
+            case kMachPortModRefsTrap:
+            case kMachPortInsertRightTrap:
+            case kMachSemaphoreSignalTrap:
+            case kMachSemaphoreWaitTrap:
+                cpu.set_reg(0, ipc::kKernSuccess);
+                return;
+            case kMachSwtchPri:
+            case kMachThreadSwitch:
+                std::this_thread::yield();
+                cpu.set_reg(0, ipc::kKernSuccess);
+                return;
             case kMachMsgTrap:
             case kMachMsg2Trap: {
-                // Minimal mach_msg_trap: send/receive message via IpcSystem
-                // a0 = msg_va, a1 = option, a2 = send_size, a3 = rcv_size, a4 = rcv_name, a5 = timeout
                 constexpr uint32_t kMachSendMsg = 1;
                 constexpr uint32_t kMachRcvMsg  = 2;
                 uint32_t option = static_cast<uint32_t>(a1);
@@ -193,7 +240,6 @@ void dispatch(Kernel& k, Task& task, Thread& thread, uint32_t svc_imm) {
     }
 
     // --- BSD syscalls ---
-    // Mask off BSD class prefix (0x2000000) if present
     int32_t bsd = num & 0xFFFF;
     switch (bsd) {
         case kSysExit:
@@ -206,11 +252,7 @@ void dispatch(Kernel& k, Task& task, Thread& thread, uint32_t svc_imm) {
 
         case kSysFork: {
             auto child = k.fork_task(task, thread);
-            if (!child) {
-                set_ret_err(cpu, kEnomem);
-                return;
-            }
-            // Parent gets child PID in x0, 0 in x1
+            if (!child) { set_ret_err(cpu, kEnomem); return; }
             set_ret_ok(cpu, static_cast<uint64_t>(child->pid));
             cpu.set_reg(1, 0);
             return;
@@ -252,25 +294,27 @@ void dispatch(Kernel& k, Task& task, Thread& thread, uint32_t svc_imm) {
             return;
         }
 
-        case kSysClose: {
+        case kSysClose:
             if (k.vfs().close(static_cast<int>(a0)) < 0) { set_ret_err(cpu, kEbadf); return; }
+            set_ret_ok(cpu, 0);
+            return;
+
+        case kSysAccess: {
+            std::string path = task.mmu->read_cstr(a0);
+            std::string host_path = k.vfs().resolve_path(path, false);
+            if (!std::filesystem::exists(host_path)) { set_ret_err(cpu, kEnoent); return; }
             set_ret_ok(cpu, 0);
             return;
         }
 
-        case kSysGetpid:
-            set_ret_ok(cpu, static_cast<uint64_t>(task.pid));
-            return;
-        case kSysGetppid:
-            set_ret_ok(cpu, static_cast<uint64_t>(task.ppid));
-            return;
+        case kSysGetpid:  set_ret_ok(cpu, static_cast<uint64_t>(task.pid)); return;
+        case kSysGetppid: set_ret_ok(cpu, static_cast<uint64_t>(task.ppid)); return;
         case kSysGetuid:
-        case kSysGeteuid:
-            set_ret_ok(cpu, task.uid);
-            return;
-        case kSysIssetugid:
-            set_ret_ok(cpu, 0);
-            return;
+        case kSysGeteuid: set_ret_ok(cpu, task.uid); return;
+        case kSysGetgid:
+        case kSysGetegid: set_ret_ok(cpu, task.gid); return;
+        case kSysIssetugid: set_ret_ok(cpu, 0); return;
+        case kSysThreadSelfid: set_ret_ok(cpu, thread.tid); return;
 
         case kSysMmap: {
             uint64_t addr = a0;
@@ -278,9 +322,7 @@ void dispatch(Kernel& k, Task& task, Thread& thread, uint32_t svc_imm) {
             uint8_t prot = static_cast<uint8_t>(a2 & 0x7);
             if (len == 0) { set_ret_err(cpu, kEinval); return; }
             if (addr == 0) {
-                uint64_t hint = is_64bit_isa(task.arch) && !is_ilp32(task.arch)
-                                    ? 0x100000000ULL : 0x10000000ULL;
-                addr = task.mmu->find_free(len, hint);
+                addr = task.mmu->find_free(len, ptr64 ? 0x100000000ULL : 0x10000000ULL);
             }
             if (!addr || !task.mmu->map(addr, len, prot)) {
                 set_ret_err(cpu, kEnomem);
@@ -290,18 +332,15 @@ void dispatch(Kernel& k, Task& task, Thread& thread, uint32_t svc_imm) {
             return;
         }
 
-        case kSysMunmap: {
-            bool had_code = task.mmu->unmap(a0, a1);
-            if (had_code) cpu.invalidate(a0, a1);
+        case kSysMunmap:
+            if (task.mmu->unmap(a0, a1)) cpu.invalidate(a0, a1);
             set_ret_ok(cpu, 0);
             return;
-        }
 
-        case kSysMprotect: {
+        case kSysMprotect:
             task.mmu->protect(a0, a1, static_cast<uint8_t>(a2 & 0x7));
             set_ret_ok(cpu, 0);
             return;
-        }
 
         case kSysSysctlByName: {
             std::string name = task.mmu->read_cstr(a0);
@@ -313,19 +352,82 @@ void dispatch(Kernel& k, Task& task, Thread& thread, uint32_t svc_imm) {
             return;
         }
 
-        case kSysCsops: {
-            // Report valid + debugged codesigning status (like iDroid/Purplish)
-            constexpr uint32_t kCsValid = 0x00000001u;
-            constexpr uint32_t kCsAdhoc = 0x00000002u;
-            if (a2 && a3 >= 4) {
-                task.mmu->w32(a2, kCsValid | kCsAdhoc);
+        case kSysSharedRegionCheckNp: {
+            uint64_t base = k.profile().shared_cache_base;
+            if (a0) {
+                if (ptr64) task.mmu->w64(a0, base);
+                else       task.mmu->w32(a0, static_cast<uint32_t>(base));
             }
             set_ret_ok(cpu, 0);
             return;
         }
 
+        case kSysCsrctl:
+            // macOS SIP check: report permissive SIP state so macOS userland runs unrestricted
+            set_ret_ok(cpu, 0);
+            return;
+
+        case kSysProcInfo: {
+            // proc_info(callnum, pid, flavor, arg, buffer, buffersize)
+            uint32_t flavor = static_cast<uint32_t>(a2);
+            if (flavor == 11 /* PROC_PIDPATHINFO */ && a4 && a5 > 0) {
+                std::string p = task.exe_path.empty() ? "/usr/bin/app" : task.exe_path;
+                size_t n = std::min<size_t>(p.size() + 1, static_cast<size_t>(a5));
+                task.mmu->write(a4, p.c_str(), n);
+                set_ret_ok(cpu, n - 1);
+                return;
+            }
+            if (a4 && a5 > 0) {
+                std::vector<uint8_t> zeros(static_cast<size_t>(a5), 0);
+                task.mmu->write(a4, zeros.data(), zeros.size());
+                set_ret_ok(cpu, a5);
+                return;
+            }
+            set_ret_ok(cpu, 0);
+            return;
+        }
+
+        case kSysCsops: {
+            constexpr uint32_t kCsValid = 0x00000001u;
+            constexpr uint32_t kCsAdhoc = 0x00000002u;
+            if (a2 && a3 >= 4) task.mmu->w32(a2, kCsValid | kCsAdhoc);
+            set_ret_ok(cpu, 0);
+            return;
+        }
+
+        case kSysGetentropy: {
+            size_t len = std::min<size_t>(static_cast<size_t>(a1), 256);
+            std::vector<uint8_t> rnd(len);
+            std::random_device rd;
+            for (size_t i = 0; i < len; ++i) rnd[i] = static_cast<uint8_t>(rd());
+            if (!task.mmu->write(a0, rnd.data(), len)) { set_ret_err(cpu, kEfault); return; }
+            set_ret_ok(cpu, 0);
+            return;
+        }
+
+        case kSysKqueue:
+            set_ret_ok(cpu, 10); // Virtual kqueue fd
+            return;
+        case kSysKevent:
+        case kSysKevent64:
+        case kSysKeventQos:
+            set_ret_ok(cpu, 0);
+            return;
+
         case kSysBsdthreadReg:
             set_ret_ok(cpu, 0x40000000ULL);
+            return;
+        case kSysWorkqOpen:
+        case kSysWorkqKernreturn:
+        case kSysBsdthreadCtl:
+        case kSysPsynchMutexWait:
+        case kSysPsynchMutexDrop:
+        case kSysPsynchCvBroad:
+        case kSysPsynchCvSignal:
+        case kSysPsynchCvWait:
+        case kSysFcntl:
+        case kSysIoctl:
+            set_ret_ok(cpu, 0);
             return;
 
         default:

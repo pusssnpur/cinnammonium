@@ -19,6 +19,7 @@ set(CORE_SOURCES
     src/jit/arm32_jit.cpp
     src/loader/macho.cpp
     src/loader/watchos_patcher.cpp
+    src/loader/shared_cache.cpp
     src/ipsw/ipsw_extractor.cpp
     src/kern/ipc.cpp
     src/kern/iokit.cpp
@@ -32,17 +33,27 @@ set(CORE_SOURCES
     src/vm/macos_vm.cpp
 )
 
-add_library(cinnammonium_core STATIC ${CORE_SOURCES})
+set(DMG_SOURCES)
+if(APPLE)
+    set(DMG_SOURCES
+        src/dmg/udif.c
+        src/dmg/volume.c
+        src/dmg/apfs.c
+        src/dmg/hfsplus.c
+    )
+endif()
+
+add_library(cinnammonium_core STATIC ${CORE_SOURCES} ${DMG_SOURCES})
 target_include_directories(cinnammonium_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_compile_options(cinnammonium_core PRIVATE
-    -Wall -Wextra -Wno-unused-parameter
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wno-unused-parameter>
 )
 
 if(APPLE)
     find_package(Threads REQUIRED)
-    target_link_libraries(cinnammonium_core PUBLIC Threads::Threads)
+    target_link_libraries(cinnammonium_core PUBLIC Threads::Threads z bz2 compression)
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(cinnammonium_core PUBLIC Threads::Threads dl)

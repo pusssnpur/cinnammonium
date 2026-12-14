@@ -7,6 +7,12 @@
 #include <fstream>
 #include <sstream>
 
+#if defined(__APPLE__)
+extern "C" {
+#include "dmg/tl_dmg.h"
+}
+#endif
+
 namespace cinna::ipsw {
 
 namespace {
@@ -217,6 +223,7 @@ bool IpswExtractor::prepare_rootfs(const ExtractOptions& opts, BootLayout& out, 
     fs::create_directories(overlay / "var/mobile/Library/NanoRegistry", ec);
 
     // Stream-extract any embedded STORE files under rootfs/ (or extract DMG payload if stored)
+    std::string extracted_dmg_path;
     std::vector<ZipEntry> entries;
     if (read_zip_entries(opts.ipsw_path, entries, err)) {
         if (opts.on_progress) opts.on_progress("Streaming IPSW payload", 0.45f);
@@ -227,10 +234,30 @@ bool IpswExtractor::prepare_rootfs(const ExtractOptions& opts, BootLayout& out, 
                     fs::path dmg_out = fs::path(opts.output_dir) / fs::path(e.name).filename();
                     std::ofstream df(dmg_out, std::ios::binary);
                     df.write(reinterpret_cast<const char*>(dmg.data()), static_cast<std::streamsize>(dmg.size()));
+                    extracted_dmg_path = dmg_out.string();
                 }
             }
         }
     }
+
+#if defined(__APPLE__)
+    if (!extracted_dmg_path.empty() && !manifest.is_aea_encrypted) {
+        if (opts.on_progress) opts.on_progress("Mounting UDIF/APFS rootfs DMG", 0.65f);
+        char dmg_err[256] = {};
+        if (TlDisk* disk = tl_disk_open(extracted_dmg_path.c_str(), dmg_err, sizeof(dmg_err))) {
+            if (TlVolume* vol = tl_volume_open(disk, dmg_err, sizeof(dmg_err))) {
+                CINNA_LOGI("ipsw", "Opened %s volume '%s'", tl_volume_kind(vol), tl_volume_name(vol));
+                tl_volume_extract(vol, "/usr/lib/dyld", (root / "usr/lib/dyld").c_str(), dmg_err, sizeof(dmg_err));
+                tl_volume_extract(vol, "/System/Library/Caches/com.apple.dyld",
+                                  (root / "System/Library/Caches/com.apple.dyld").c_str(), dmg_err, sizeof(dmg_err));
+                tl_volume_extract(vol, "/System/Library/CoreServices/Carousel.app",
+                                  (root / "System/Library/CoreServices/Carousel.app").c_str(), dmg_err, sizeof(dmg_err));
+                tl_volume_close(vol);
+            }
+            tl_disk_close(disk);
+        }
+    }
+#endif
 
     if (opts.on_progress) opts.on_progress("Writing Cinnammonium identity & OS seeds", 0.80f);
 

@@ -24,6 +24,9 @@ targets:
         OTHER_LDFLAGS:
           - "-lcinnammonium_core"
           - "-lc++"
+          - "-lz"
+          - "-lbz2"
+          - "-lcompression"
         LIBRARY_SEARCH_PATHS:
           - "$(PROJECT_DIR)/../build-ios"
         SWIFT_OBJC_BRIDGING_HEADER: Cinnammonium/EmulatorBridge.h

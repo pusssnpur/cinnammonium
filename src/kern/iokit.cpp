@@ -136,7 +136,34 @@ void IOKitRegistry::populate_for_profile(const profile::DeviceProfile& prof) {
         register_service(std::move(taptic));
     }
 
-    // 7. Audio & Power Source
+    // 7. macOS-specific hardware (AppleSMC, IOHIDSystem, IODisplayWrangler, APFS)
+    if (prof.os_family == OsFamily::macOS) {
+        IOService smc;
+        smc.name = "AppleSMC";
+        smc.class_name = "AppleSMC";
+        smc.super_classes = {"IOService"};
+        register_service(std::move(smc));
+
+        IOService hid_sys;
+        hid_sys.name = "IOHIDSystem";
+        hid_sys.class_name = "IOHIDSystem";
+        hid_sys.super_classes = {"IOService"};
+        register_service(std::move(hid_sys));
+
+        IOService wrangler;
+        wrangler.name = "IODisplayWrangler";
+        wrangler.class_name = "IODisplayWrangler";
+        wrangler.super_classes = {"IOService"};
+        register_service(std::move(wrangler));
+
+        IOService apfs;
+        apfs.name = "AppleAPFSContainer";
+        apfs.class_name = "AppleAPFSContainer";
+        apfs.super_classes = {"IOService"};
+        register_service(std::move(apfs));
+    }
+
+    // 8. Audio & Power Source
     IOService audio;
     audio.name = "audio-codec";
     audio.class_name = "IOAudio2Device";

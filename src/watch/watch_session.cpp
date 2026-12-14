@@ -1,5 +1,9 @@
 #include "watch/watch_session.h"
 #include "common/log.h"
+#include "loader/shared_cache.h"
+
+#include <filesystem>
+#include <thread>
 
 namespace cinna::watch {
 
@@ -40,12 +44,33 @@ bool WatchSession::initialize_runtime(const std::string& profile_override, std::
     hid_.set_on_wrist(true);
     hid_.bind_to_iokit(kernel_->iokit());
 
-    // 3. Allocate Carousel's primary display IOSurface (e.g. 396x484 for Series 9)
+    // 3. Allocate primary display IOSurface (e.g. 396x484 for Series 9, 1170x2532 for iPhone, 1440x900 for Mac)
     auto fb = surfaces_.create_surface(prof.screen_w, prof.screen_h);
     primary_surface_id_ = fb->id;
 
+    // 4. If real extracted binary + dyld_shared_cache exist in rootfs, map shared cache and launch!
+    std::string host_bin = kernel_->vfs().resolve_path(layout_.carousel_path, false);
+    if (!layout_.carousel_path.empty() && std::filesystem::exists(host_bin)) {
+        std::string spawn_err;
+        auto task = kernel_->spawn_file(layout_.carousel_path, {layout_.carousel_path}, {}, &spawn_err);
+        if (task) {
+            std::string host_cache = kernel_->vfs().resolve_path(layout_.shared_cache_path, false);
+            if (std::filesystem::exists(host_cache)) {
+                loader::SharedCacheInfo sc_info;
+                loader::SharedCacheLoader::map_into_mmu(host_cache, *task->mmu, sc_info);
+            }
+            surfaces_.map_into_guest(primary_surface_id_, *task->mmu);
+            std::thread([k = kernel_.get(), t = task]() {
+                k->run_task_blocking(*t);
+            }).detach();
+        } else {
+            CINNA_LOGW("watch_session", "Could not spawn %s: %s", layout_.carousel_path.c_str(), spawn_err.c_str());
+        }
+    }
+
     CINNA_LOGI("watch_session",
-               "watchOS session initialized: %s (%s) display=%ux%u surface_id=%u",
+               "%s session initialized: %s (%s) display=%ux%u surface_id=%u",
+               os_family_name(prof.os_family),
                prof.hw_machine.c_str(), prof.os_version.c_str(),
                prof.screen_w, prof.screen_h, primary_surface_id_);
     return true;

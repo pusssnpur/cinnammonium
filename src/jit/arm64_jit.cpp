@@ -337,6 +337,104 @@ bool Arm64Jit::step_insn(uint32_t insn) {
         return true;
     }
 
+    // TBZ / TBNZ
+    if ((insn & 0x7E000000) == 0x36000000) {
+        bool nz = (insn >> 24) & 1;
+        uint32_t bit = (((insn >> 31) & 1) << 5) | ((insn >> 19) & 0x1F);
+        int64_t off = sign_extend((insn >> 5) & 0x3FFF, 14) << 2;
+        uint32_t rt = insn & 0x1F;
+        bool is_set = ((read_gpr(rt) >> bit) & 1) != 0;
+        ctx_.pc = (is_set == nz) ? (pc + off) : next_pc;
+        return true;
+    }
+
+    // LDR (literal, 32-bit / 64-bit)
+    if ((insn & 0x3F000000) == 0x18000000) {
+        uint32_t opc = (insn >> 30) & 3;
+        int64_t off = sign_extend((insn >> 5) & 0x7FFFF, 19) << 2;
+        uint32_t rt = insn & 0x1F;
+        uint64_t addr = pc + off;
+        bool ok = false;
+        uint64_t val = (opc == 0) ? mmu_.r32(addr, &ok) : mmu_.r64(addr, &ok);
+        if (!ok) {
+            if (on_fault) on_fault(pc, addr, "data_abort_literal");
+            halt();
+            return false;
+        }
+        write_gpr(rt, val);
+        ctx_.pc = next_pc;
+        return true;
+    }
+
+    // STP / LDP (32-bit & 64-bit, signed offset / pre-index / post-index)
+    if ((insn & 0x3A000000) == 0x28000000) {
+        bool is64 = (insn >> 31) & 1;
+        bool is_load = (insn >> 22) & 1;
+        uint32_t mode = (insn >> 23) & 3; // 1=post, 2=signed-off, 3=pre
+        int64_t imm7 = sign_extend((insn >> 15) & 0x7F, 7);
+        int64_t off = imm7 * (is64 ? 8 : 4);
+        uint32_t rt2 = (insn >> 10) & 0x1F;
+        uint32_t rn  = (insn >> 5) & 0x1F;
+        uint32_t rt  = insn & 0x1F;
+
+        uint64_t base = read_gpr(rn, true);
+        uint64_t addr = (mode == 1) ? base : (base + off);
+        bool ok = true;
+        if (is_load) {
+            uint64_t v1 = 0, v2 = 0;
+            if (is64) {
+                v1 = mmu_.r64(addr, &ok);
+                if (ok) v2 = mmu_.r64(addr + 8, &ok);
+            } else {
+                v1 = mmu_.r32(addr, &ok);
+                if (ok) v2 = mmu_.r32(addr + 4, &ok);
+            }
+            if (ok) { write_gpr(rt, v1); write_gpr(rt2, v2); }
+        } else {
+            uint64_t v1 = read_gpr(rt);
+            uint64_t v2 = read_gpr(rt2);
+            if (is64) {
+                ok = mmu_.w64(addr, v1) && mmu_.w64(addr + 8, v2);
+            } else {
+                ok = mmu_.w32(addr, static_cast<uint32_t>(v1)) &&
+                     mmu_.w32(addr + 4, static_cast<uint32_t>(v2));
+            }
+        }
+        if (!ok) {
+            if (on_fault) on_fault(pc, addr, is_load ? "ldp_fault" : "stp_fault");
+            halt();
+            return false;
+        }
+        if (mode == 1 || mode == 3) {
+            write_gpr(rn, base + off, true);
+        }
+        ctx_.pc = next_pc;
+        return true;
+    }
+
+    // CSEL / CSINC / CSINV / CSNEG
+    if ((insn & 0x1FE00800) == 0x1A800000) {
+        bool is64 = (insn >> 31) & 1;
+        bool inv  = (insn >> 30) & 1;
+        uint32_t rm   = (insn >> 16) & 0x1F;
+        uint32_t cond = (insn >> 12) & 0xF;
+        bool inc  = (insn >> 10) & 1;
+        uint32_t rn   = (insn >> 5) & 0x1F;
+        uint32_t rd   = insn & 0x1F;
+        uint64_t res = 0;
+        if (eval_cond(cond)) {
+            res = read_gpr(rn);
+        } else {
+            res = read_gpr(rm);
+            if (inv) res = ~res;
+            if (inc) res += 1;
+        }
+        if (!is64) res = static_cast<uint32_t>(res);
+        write_gpr(rd, res);
+        ctx_.pc = next_pc;
+        return true;
+    }
+
     // LDR / STR (unsigned immediate, 32-bit & 64-bit)
     if ((insn & 0x3B000000) == 0x39000000) {
         uint32_t size = (insn >> 30) & 3; // 0=B, 1=H, 2=W, 3=X

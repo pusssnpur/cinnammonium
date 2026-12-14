@@ -294,6 +294,40 @@ void test_ipados_surface_and_macos_vm() {
     std::printf("[PASS] test_ipados_surface_and_macos_vm\n");
 }
 
+void test_macos_usermode_kernel_and_shared_cache() {
+    const auto* mac = cinna::profile::find_profile("macos-usermode");
+    CHECK(mac != nullptr);
+    CHECK(mac->os_family == cinna::OsFamily::macOS);
+
+    cinna::kern::Kernel kernel(*mac);
+    // Verify macOS IOKit services
+    CHECK(kernel.iokit().find_matching("AppleSMC") != nullptr);
+    CHECK(kernel.iokit().find_matching("IODisplayWrangler") != nullptr);
+    CHECK(kernel.iokit().find_matching("IOHIDSystem") != nullptr);
+    CHECK(kernel.iokit().find_matching("AppleAPFSContainer") != nullptr);
+
+    // Guest macOS arm64e binary using STP/LDP, csrctl(483), shared_region_check_np(294), exit(0)
+    std::vector<uint32_t> code = {
+        0xD503233F, // PACIASP
+        0xA9BF7BFD, // STP X29, X30, [SP, #-16]!
+        0xD2803C70, // MOVZ X16, #483 (SYS_csrctl)
+        0xD4001001, // SVC #0x80
+        0xD28024D0, // MOVZ X16, #294 (SYS_shared_region_check_np)
+        0xD2800000, // MOVZ X0, #0
+        0xD4001001, // SVC #0x80
+        0xA8C17BFD, // LDP X29, X30, [SP], #16
+        0xD2800000, // MOVZ X0, #0
+        0xD2800030, // MOVZ X16, #1 (SYS_exit)
+        0xD4001001, // SVC #0x80
+    };
+    auto macho = make_arm64_macho(code, {}, true);
+    std::string err;
+    auto task = kernel.spawn_bytes("/System/Library/CoreServices/Finder", macho, {"Finder"}, {}, &err);
+    CHECK(task != nullptr);
+    CHECK(kernel.run_task_blocking(*task) == 0);
+    std::printf("[PASS] test_macos_usermode_kernel_and_shared_cache\n");
+}
+
 } // namespace
 
 int main() {
@@ -301,6 +335,7 @@ int main() {
     test_soft_mmu_cow_and_64bit_va();
     test_watchos_ipsw_boot_and_carousel_session();
     test_ipados_surface_and_macos_vm();
-    std::printf("All Cinnammonium watchOS-on-iOS tests passed!\n");
+    test_macos_usermode_kernel_and_shared_cache();
+    std::printf("All Cinnammonium watchOS/iOS/iPadOS/macOS tests passed!\n");
     return 0;
 }

@@ -13,7 +13,9 @@ targets:
       - path: ../src/gfx/metal_bridge.mm
     settings:
       base:
+        PRODUCT_NAME: Cinnammonium
         PRODUCT_BUNDLE_IDENTIFIER: dev.cinnammonium.app
+        ALWAYS_SEARCH_USER_PATHS: "NO"
         SWIFT_VERSION: "5.9"
         CLANG_CXX_LANGUAGE_STANDARD: c++20
         CLANG_CXX_LIBRARY: libc++
@@ -51,7 +53,9 @@ targets:
       - path: JITHelper
     settings:
       base:
+        PRODUCT_NAME: CinnammoniumJITHelper
         PRODUCT_BUNDLE_IDENTIFIER: dev.cinnammonium.app.jithelper
+        ALWAYS_SEARCH_USER_PATHS: "NO"
         SWIFT_VERSION: "5.9"
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"

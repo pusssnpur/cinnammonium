@@ -10,6 +10,11 @@
 #include "vm/macos_vm.h"
 #include "watch/watch_session.h"
 
+extern "C" {
+#include "dmg/tl_dmg.h"
+#include "tl/loader/tl_loader.h"
+}
+
 #include <memory>
 
 @implementation CinnaProfileInfo
@@ -185,6 +190,86 @@
 
     _kernel = std::make_unique<cinna::kern::Kernel>(prof);
     _kernel->vfs().set_roots(root, ov);
+    return YES;
+}
+
+- (BOOL)extractDmgAtPath:(NSString *)dmgPath
+               toRootfs:(NSString *)rootfsPath
+                  error:(NSError * _Nullable * _Nullable)error {
+    char errbuf[256] = {};
+    TlDisk *disk = tl_disk_open(dmgPath.UTF8String, errbuf, sizeof(errbuf));
+    if (!disk) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"Cinnammonium"
+                                         code:10
+                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:errbuf]}];
+        }
+        return NO;
+    }
+    TlVolume *vol = tl_volume_open(disk, errbuf, sizeof(errbuf));
+    if (!vol) {
+        tl_disk_close(disk);
+        if (error) {
+            *error = [NSError errorWithDomain:@"Cinnammonium"
+                                         code:11
+                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:errbuf]}];
+        }
+        return NO;
+    }
+
+    NSString *dyldDst = [rootfsPath stringByAppendingPathComponent:@"usr/lib/dyld"];
+    NSString *scDst   = [rootfsPath stringByAppendingPathComponent:@"System/Library/Caches/com.apple.dyld"];
+    NSString *cslDst  = [rootfsPath stringByAppendingPathComponent:@"System/Library/CoreServices/Carousel.app"];
+    NSString *sbDst   = [rootfsPath stringByAppendingPathComponent:@"System/Library/CoreServices/SpringBoard.app"];
+    NSString *fndDst  = [rootfsPath stringByAppendingPathComponent:@"System/Library/CoreServices/Finder.app"];
+
+    tl_volume_extract(vol, "/usr/lib/dyld", dyldDst.UTF8String, errbuf, sizeof(errbuf));
+    tl_volume_extract(vol, "/System/Library/Caches/com.apple.dyld", scDst.UTF8String, errbuf, sizeof(errbuf));
+    tl_volume_extract(vol, "/System/Library/CoreServices/Carousel.app", cslDst.UTF8String, errbuf, sizeof(errbuf));
+    tl_volume_extract(vol, "/System/Library/CoreServices/SpringBoard.app", sbDst.UTF8String, errbuf, sizeof(errbuf));
+    tl_volume_extract(vol, "/System/Library/CoreServices/Finder.app", fndDst.UTF8String, errbuf, sizeof(errbuf));
+
+    tl_volume_close(vol);
+    tl_disk_close(disk);
+    return YES;
+}
+
+- (BOOL)launchInProcessMachO:(NSString *)machoPath
+                       error:(NSError * _Nullable * _Nullable)error {
+    if (!_prewarmedJit.valid()) {
+        if (![self prewarmJitWithSizeMB:256 wxMode:0]) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"Cinnammonium"
+                                             code:12
+                                         userInfo:@{NSLocalizedDescriptionKey: @"StikJIT region not allocated (attach StikDebug / prewarm in Settings)"}];
+            }
+            return NO;
+        }
+    }
+
+    static TlHost host{};
+    tl_host_init_region(&host, _prewarmedJit.rx_base, _prewarmedJit.rw_base, _prewarmedJit.size);
+    host.map_install_name = tl_ios_map_install_name;
+    host.soft_missing = 1;
+    host.ios_kernel_rules = 1;
+    host.processes_as_threads = 1;
+
+    char errbuf[256] = {};
+    TlImage *img = tl_load(&host, machoPath.UTF8String, errbuf, sizeof(errbuf));
+    if (!img) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"Cinnammonium"
+                                         code:13
+                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:errbuf]}];
+        }
+        return NO;
+    }
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        const char *argv[] = { machoPath.UTF8String, nullptr };
+        const char *envp[] = { "HOME=/var/mobile", nullptr };
+        tl_run_main(img, 1, argv, envp);
+    });
     return YES;
 }
 

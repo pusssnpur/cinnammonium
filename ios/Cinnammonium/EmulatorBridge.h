@@ -37,6 +37,15 @@ NS_ASSUME_NONNULL_BEGIN
          metalLayer:(nullable CAMetalLayer *)layer
               error:(NSError * _Nullable * _Nullable)error;
 
+// Extract key Apple OS directories (/usr/lib/dyld, dyld_shared_cache, Carousel/SpringBoard/Finder) from a decrypted DMG.
+- (BOOL)extractDmgAtPath:(NSString *)dmgPath
+               toRootfs:(NSString *)rootfsPath
+                  error:(NSError * _Nullable * _Nullable)error;
+
+// Load & execute an extracted arm64 Mach-O natively in-process using Henge's tl_load + StikJIT split-W^X memory.
+- (BOOL)launchInProcessMachO:(NSString *)machoPath
+                       error:(NSError * _Nullable * _Nullable)error;
+
 - (void)attachMetalLayer:(CAMetalLayer *)layer;
 
 // Virtualized Apple Watch HID inputs

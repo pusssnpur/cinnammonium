@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(cinnammonium VERSION 0.1.0 LANGUAGES C CXX)
+project(cinnammonium VERSION 0.1.0 LANGUAGES C CXX ASM)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -34,6 +34,7 @@ set(CORE_SOURCES
 )
 
 set(DMG_SOURCES)
+set(TL_SOURCES)
 if(APPLE)
     set(DMG_SOURCES
         src/dmg/udif.c
@@ -41,9 +42,18 @@ if(APPLE)
         src/dmg/apfs.c
         src/dmg/hfsplus.c
     )
+    set(TL_SOURCES
+        src/tl/loader/tl_loader.c
+        src/tl/loader/tl_bundle.m
+        src/tl/loader/tl_stubs.m
+        src/tl/loader/tl_tlv.S
+    )
+    set_source_files_properties(src/tl/loader/tl_bundle.m src/tl/loader/tl_stubs.m PROPERTIES
+        COMPILE_FLAGS "-fobjc-arc"
+    )
 endif()
 
-add_library(cinnammonium_core STATIC ${CORE_SOURCES} ${DMG_SOURCES})
+add_library(cinnammonium_core STATIC ${CORE_SOURCES} ${DMG_SOURCES} ${TL_SOURCES})
 target_include_directories(cinnammonium_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
@@ -53,7 +63,12 @@ target_compile_options(cinnammonium_core PRIVATE
 
 if(APPLE)
     find_package(Threads REQUIRED)
-    target_link_libraries(cinnammonium_core PUBLIC Threads::Threads z bz2 compression)
+    target_link_libraries(cinnammonium_core PUBLIC
+        Threads::Threads
+        z bz2 compression
+        "-framework Foundation"
+        "-framework CoreFoundation"
+    )
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(cinnammonium_core PUBLIC Threads::Threads dl)

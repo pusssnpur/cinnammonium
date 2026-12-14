@@ -271,26 +271,61 @@ struct FirmwarePickerView: View {
         errorMessage = nil
 
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let workDir = docs.appendingPathComponent("boot/\(model.identifier)").path
+        let workDir = docs.appendingPathComponent("boot/\(model.identifier)")
+        let userAeaKey = UserDefaults.standard.string(forKey: "aeaKey")
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        Task.detached(priority: .userInitiated) {
             defer { if stopScoped { ipswURL.stopAccessingSecurityScopedResource() } }
             do {
                 try bridge.bootWatchIpsw(
                     ipswURL.path,
-                    workDir: workDir,
+                    workDir: workDir.path,
                     metalLayer: nil,
                     progress: { stage, p in
-                        self.prepareStage = stage
-                        self.prepareProgress = p
+                        Task { @MainActor in
+                            self.prepareStage = stage
+                            self.prepareProgress = p
+                        }
                     }
                 )
-                DispatchQueue.main.async {
+
+                // If an Apple Encrypted Archive (.dmg.aea) was extracted, decrypt it and unpack APFS/HFS+
+                let fm = FileManager.default
+                if let aeaFile = (try? fm.contentsOfDirectory(at: workDir, includingPropertiesForKeys: nil))?.first(where: { $0.pathExtension == "aea" }) {
+                    let decDmg = workDir.appendingPathComponent("rootfs_decrypted.dmg")
+                    if !fm.fileExists(atPath: decDmg.path) {
+                        try await AEADecryptor.decrypt(
+                            aeaURL: aeaFile,
+                            to: decDmg,
+                            userKeyBase64: userAeaKey,
+                            progress: { stage, p in
+                                Task { @MainActor in
+                                    self.prepareStage = stage
+                                    self.prepareProgress = p
+                                }
+                            }
+                        )
+                    }
+                    let rootfsDir = workDir.appendingPathComponent("rootfs").path
+                    try bridge.extractDmg(atPath: decDmg.path, toRootfs: rootfsDir)
+
+                    // Launch extracted primary binary in-process via Henge tl_load + StikJIT if JIT is active
+                    let candidates = [
+                        "\(rootfsDir)/System/Library/CoreServices/Carousel.app/Carousel",
+                        "\(rootfsDir)/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+                        "\(rootfsDir)/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
+                    ]
+                    if let bin = candidates.first(where: { fm.fileExists(atPath: $0) }), bridge.isJitAllocated() {
+                        try? bridge.launch(inProcessMachO: bin)
+                    }
+                }
+
+                await MainActor.run {
                     self.isPreparing = false
                     self.showDisplay = true
                 }
             } catch {
-                DispatchQueue.main.async {
+                await MainActor.run {
                     self.isPreparing = false
                     self.errorMessage = "Prepare failed: \(error.localizedDescription)"
                 }

@@ -30,7 +30,7 @@ jobs:
 
   ios-build-ipa:
     name: iOS arm64 Build & Unsigned IPA
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 

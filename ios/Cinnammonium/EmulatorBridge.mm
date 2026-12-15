@@ -9,6 +9,10 @@
 #include "profile/profile.h"
 #include "vm/macos_vm.h"
 #include "watch/watch_session.h"
+#include "loader/watchos_patcher.h"
+
+#include <fstream>
+#include <vector>
 
 extern "C" {
 #include "dmg/tl_dmg.h"
@@ -260,8 +264,32 @@ extern "C" {
     host.ios_kernel_rules = 1;
     host.processes_as_threads = 1;
 
+    // Strip arm64e PAC instructions and rewrite PLATFORM_WATCHOS -> PLATFORM_IOS before tl_load
+    std::string targetPath = machoPath.UTF8String;
+    {
+        std::ifstream in(targetPath, std::ios::binary | std::ios::ate);
+        if (in.is_open()) {
+            auto sz = in.tellg();
+            if (sz > 0) {
+                in.seekg(0);
+                std::vector<uint8_t> raw(static_cast<size_t>(sz));
+                in.read(reinterpret_cast<char *>(raw.data()), sz);
+                cinna::loader::WatchOsPatchStats stats{};
+                std::string perr;
+                if (cinna::loader::patch_watchos_macho_in_place(raw, stats, &perr)) {
+                    std::string patchedPath = targetPath + ".patched";
+                    std::ofstream out(patchedPath, std::ios::binary | std::ios::trunc);
+                    if (out.is_open()) {
+                        out.write(reinterpret_cast<const char *>(raw.data()), static_cast<std::streamsize>(raw.size()));
+                        targetPath = patchedPath;
+                    }
+                }
+            }
+        }
+    }
+
     char errbuf[256] = {};
-    TlImage *img = tl_load(&host, machoPath.UTF8String, errbuf, sizeof(errbuf));
+    TlImage *img = tl_load(&host, targetPath.c_str(), errbuf, sizeof(errbuf));
     if (!img) {
         if (error) {
             *error = [NSError errorWithDomain:@"Cinnammonium"

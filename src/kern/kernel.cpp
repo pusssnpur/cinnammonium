@@ -2,6 +2,7 @@
 #include "common/log.h"
 #include "jit/arm32_jit.h"
 #include "jit/arm64_jit.h"
+#include "kern/mig_server.h"
 #include "kern/syscalls.h"
 
 namespace cinna::kern {
@@ -11,7 +12,7 @@ Kernel::Kernel(const profile::DeviceProfile& prof) : profile_(prof) {
     // Allocate a modest JIT region for usermode blocks (scales up to 512MB–1GB on iOS)
     jit_region_ = jit::JitWxManager::allocate(16ULL * 1024 * 1024);
 
-    host_port_ = ipc_.create_port("host");
+    host_port_ = ipc_.create_port("host", std::make_shared<mig::HostKObject>());
     bootstrap_port_ = ipc_.create_port("bootstrap");
     iokit_.populate_for_profile(profile_);
 
@@ -82,7 +83,7 @@ std::shared_ptr<Task> Kernel::spawn_bytes(const std::string& exe_name,
     task->arch = img.arch;
 
     // Setup Mach ports for task
-    task->task_port = ipc_.create_port("task:" + exe_name);
+    task->task_port = ipc_.create_port("task:" + exe_name, std::make_shared<mig::TaskKObject>(task->pid));
     task->task_port_name = task->ports.insert_send(task->task_port);
     task->host_port_name = task->ports.insert_send(host_port_);
     task->bootstrap_port_name = task->ports.insert_send(bootstrap_port_);

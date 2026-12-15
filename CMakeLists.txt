@@ -27,6 +27,7 @@ set(CORE_SOURCES
     src/kern/vfs.cpp
     src/kern/syscalls.cpp
     src/kern/kernel.cpp
+    src/kern/mig_server.cpp
     src/watch/nano_registry.cpp
     src/watch/watch_hid.cpp
     src/watch/watch_session.cpp

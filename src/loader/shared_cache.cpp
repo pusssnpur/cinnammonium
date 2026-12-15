@@ -2,7 +2,10 @@
 #include "common/log.h"
 
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 
 namespace cinna::loader {
 
@@ -117,6 +120,18 @@ bool SharedCacheLoader::map_into_mmu(const std::string& cache_path,
             mmu.write(va, buf.data(), got);
             va += got;
             remaining -= got;
+        }
+    }
+
+    // Also map numbered subcaches (.01, .02, ...) if present on disk (iOS 15+ / watchOS / macOS).
+    if (cache_path.find(".0") == std::string::npos) {
+        for (int idx = 1; idx <= 32; ++idx) {
+            std::ostringstream ss;
+            ss << cache_path << "." << std::setw(2) << std::setfill('0') << idx;
+            std::string sub_path = ss.str();
+            if (!std::filesystem::exists(sub_path)) break;
+            SharedCacheInfo sub_info;
+            map_into_mmu(sub_path, mmu, sub_info, nullptr);
         }
     }
     return true;

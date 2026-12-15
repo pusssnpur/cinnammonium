@@ -344,6 +344,24 @@ void test_macos_usermode_kernel_and_shared_cache() {
     auto task = kernel.spawn_bytes("/System/Library/CoreServices/Finder", macho, {"Finder"}, {}, &err);
     CHECK(task != nullptr);
     CHECK(kernel.run_task_blocking(*task) == 0);
+
+    // Verify iDroid MIG HostKObject (host_page_size = 201)
+    auto reply_port = kernel.ipc().create_port("mig_reply");
+    auto* host_entry = task->ports.lookup(task->host_port_name);
+    CHECK(host_entry != nullptr && host_entry->port != nullptr);
+    auto mig_req = std::make_unique<cinna::kern::ipc::Message>();
+    mig_req->dest = host_entry->port;
+    mig_req->reply = reply_port;
+    mig_req->id = 201; // host_page_size
+    mig_req->data.resize(32, 0);
+    CHECK(kernel.ipc().send(kernel, *task, std::move(mig_req)) == cinna::kern::ipc::kKernSuccess);
+    std::unique_ptr<cinna::kern::ipc::Message> mig_rep;
+    CHECK(kernel.ipc().receive(reply_port, mig_rep, 0) == cinna::kern::ipc::kKernSuccess);
+    CHECK(mig_rep && mig_rep->data.size() == 40);
+    uint32_t page_sz = 0;
+    std::memcpy(&page_sz, mig_rep->data.data() + 36, 4);
+    CHECK(page_sz == 0x4000);
+
     std::printf("[PASS] test_macos_usermode_kernel_and_shared_cache\n");
 }
 

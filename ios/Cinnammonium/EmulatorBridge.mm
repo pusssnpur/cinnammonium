@@ -524,13 +524,9 @@ static void cinna_tl_log(const char *line) {
 }
 
 - (NSString *)runGuestSelfTest {
-    auto prof = cinna::profile::by_id("ios-modern");
+    const auto *prof = cinna::profile::find_profile("ios-modern");
     if (!prof) return @"Profile ios-modern not found";
     cinna::kern::Kernel kern(*prof);
-    std::string captured;
-    kern.set_stdout_callback([&captured](const std::string &s) {
-        captured += s;
-    });
 
     // Build a minimal valid arm64 Mach-O (MH_EXECUTE) that runs:
     //   adr x1, msg; mov x0, #1; mov x2, #18; mov x16, #4 (SYS_write); svc #0x80
@@ -580,9 +576,10 @@ static void cinna_tl_log(const char *line) {
     if (!task) {
         return [NSString stringWithFormat:@"spawn_bytes failed: %s", err.c_str()];
     }
-    kern.run_task(*task);
+    int exitCode = kern.run_task_blocking(*task);
+    std::string captured = kern.vfs().take_captured_stdout();
     NSString *out = [NSString stringWithFormat:@"exit=%d stdout=\"%@\"",
-                     task->exit_status,
+                     exitCode,
                      [NSString stringWithUTF8String:captured.c_str()] ?: @""];
     cinna_tl_log(out.UTF8String);
     return out;

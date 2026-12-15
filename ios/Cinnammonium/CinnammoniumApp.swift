@@ -327,7 +327,7 @@ struct FirmwarePickerView: View {
                         self.prepareStage = "macOS Running"
                         self.prepareProgress = 1.0
                         self.isPreparing = false
-                        self.isRunning = true
+                        self.showDisplay = true
                     }
                     return
                 }
@@ -640,7 +640,7 @@ struct LiveEmulatorDisplayView: View {
                                 if family == .mac, geo.size.width > 0, geo.size.height > 0 {
                                     let nx = max(0.0, min(1.0, Double(v.location.x / geo.size.width)))
                                     let ny = max(0.0, min(1.0, Double(v.location.y / geo.size.height)))
-                                    bridge.sendMacPointerAtX(nx, y: ny)
+                                    bridge.sendMacPointerAt(x: nx, y: ny)
                                     bridge.sendMacMouseButton(0, down: true)
                                 }
                             }

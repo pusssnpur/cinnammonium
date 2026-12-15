@@ -3,9 +3,13 @@ name: Build Cinnammonium (Linux Tests & iOS IPA)
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   linux-build-and-test:
@@ -92,3 +96,14 @@ jobs:
         with:
           name: Cinnammonium-ios-unsigned-ipa
           path: dist/Cinnammonium-ios-unsigned.ipa
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          gh release create "$TAG" dist/Cinnammonium-ios-unsigned.ipa \
+            --title "Cinnammonium $TAG (Unsigned IPA)" \
+            --notes "Unsigned arm64 iOS IPA built from $GITHUB_SHA. Sideload with SideStore / AltStore / TrollStore and attach StikDebug for JIT." \
+            || gh release upload "$TAG" dist/Cinnammonium-ios-unsigned.ipa --clobber

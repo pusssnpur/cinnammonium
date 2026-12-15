@@ -4,6 +4,7 @@
 #include "jit/arm64_jit.h"
 #include "kern/mig_server.h"
 #include "kern/syscalls.h"
+#include "loader/shared_cache.h"
 
 namespace cinna::kern {
 
@@ -167,6 +168,22 @@ std::shared_ptr<Task> Kernel::spawn_file(const std::string& guest_path,
         } else {
             CINNA_LOGW("kernel", "Dylinker %s unavailable (%s); entering image directly",
                        img.dylinker.c_str(), dyld_err.c_str());
+        }
+    }
+
+    // Map dyld_shared_cache if extracted in VFS (iOS/watchOS/macOS)
+    for (const char* cache_rel : {
+             "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
+             "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
+             "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"}) {
+        std::string cache_host = vfs_.resolve_path(cache_rel, false);
+        loader::SharedCacheInfo sc_info;
+        std::string sc_err;
+        if (loader::SharedCacheLoader::map_into_mmu(cache_host, *task->mmu, sc_info, &sc_err)) {
+            CINNA_LOGI("kernel", "Mapped %s at 0x%llx (%zu segments)",
+                       cache_rel, static_cast<unsigned long long>(sc_info.base_address),
+                       sc_info.mappings.size());
+            break;
         }
     }
 

@@ -58,38 +58,21 @@ targets:
       - sdk: ImageIO.framework
       - sdk: CoreVideo.framework
       - sdk: UniformTypeIdentifiers.framework
-      - target: CinnammoniumJITHelper
-        embed: true
     info:
       path: Cinnammonium/Info.plist
       properties:
         CFBundleDisplayName: Cinnammonium
-        CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "0.1.2"
+        CFBundleVersion: "3"
         UILaunchScreen: {}
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-
-  CinnammoniumJITHelper:
-    type: app-extension
-    platform: iOS
-    sources:
-      - path: JITHelper
-    settings:
-      base:
-        PRODUCT_NAME: CinnammoniumJITHelper
-        PRODUCT_BUNDLE_IDENTIFIER: dev.cinnammonium.app.jithelper
-        ALWAYS_SEARCH_USER_PATHS: "NO"
-        SWIFT_VERSION: "5.9"
-        CODE_SIGNING_ALLOWED: "NO"
-        CODE_SIGNING_REQUIRED: "NO"
-        CODE_SIGN_IDENTITY: ""
-    info:
-      path: JITHelper/Info.plist
-      properties:
-        CFBundleDisplayName: CinnammoniumJITHelper
-        CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "1"
-        NSExtension:
-          NSExtensionPointIdentifier: com.apple.extensionkit.generic
-          NSExtensionPrincipalClass: CinnammoniumJITHelper
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight

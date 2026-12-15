@@ -2,6 +2,8 @@
 #include "common/log.h"
 
 #include <chrono>
+#include <cstddef>
+#include <cstring>
 
 namespace cinna::jit {
 
@@ -135,6 +137,36 @@ void Arm64Jit::update_nzcv_sub(uint64_t a, uint64_t b, uint64_t res, bool is64) 
     ctx_.nzcv = flags;
 }
 
+#if defined(__aarch64__)
+extern "C" {
+static bool cinna_arm64_jit_step_fallback(cinna::jit::Arm64Jit* jit, uint32_t insn) {
+    return jit->step_insn_public(insn);
+}
+static void cinna_arm64_jit_on_svc(cinna::jit::Arm64Jit* jit, uint32_t imm) {
+    jit->handle_svc_public(imm);
+}
+}
+
+namespace {
+inline void emit32(std::vector<uint32_t>& out, uint32_t w) { out.push_back(w); }
+
+inline void emit_mov64(std::vector<uint32_t>& out, uint32_t rd, uint64_t val) {
+    emit32(out, 0xD2800000u | ((val & 0xFFFFu) << 5) | rd); // MOVZ
+    if (val >> 16) emit32(out, 0xF2A00000u | (((val >> 16) & 0xFFFFu) << 5) | rd);
+    if (val >> 32) emit32(out, 0xF2C00000u | (((val >> 32) & 0xFFFFu) << 5) | rd);
+    if (val >> 48) emit32(out, 0xF2E00000u | (((val >> 48) & 0xFFFFu) << 5) | rd);
+}
+
+inline void emit_ldr_ctx(std::vector<uint32_t>& out, uint32_t rt, size_t off) {
+    emit32(out, 0xF9400000u | (static_cast<uint32_t>(off / 8) << 10) | (28u << 5) | rt);
+}
+
+inline void emit_str_ctx(std::vector<uint32_t>& out, uint32_t rt, size_t off) {
+    emit32(out, 0xF9000000u | (static_cast<uint32_t>(off / 8) << 10) | (28u << 5) | rt);
+}
+} // namespace
+#endif
+
 const Arm64Block* Arm64Jit::lookup_or_compile(uint64_t pc) {
     auto it = blocks_.find(pc);
     if (it != blocks_.end()) return &it->second;
@@ -159,12 +191,95 @@ const Arm64Block* Arm64Jit::lookup_or_compile(uint64_t pc) {
     }
 
 #if defined(__aarch64__)
-    // On Apple Silicon / iOS, reserve native JIT emission slot in the W^X region.
     if (jit_region_ && jit_region_->valid()) {
-        size_t bytes = (blk.insns.size() + 4) * sizeof(uint32_t);
+        std::vector<uint32_t> code;
+        code.reserve(blk.insns.size() * 6 + 16);
+        // Prologue: save x29, x30, x27, x28; x28 = CpuContext*, x27 = Arm64Jit*
+        emit32(code, 0xA9BE7BFDu); // stp x29, x30, [sp, #-32]!
+        emit32(code, 0xA90173FBu); // stp x27, x28, [sp, #16]
+        emit32(code, 0xAA0003FCu); // mov x28, x0
+        emit32(code, 0xAA0103FBu); // mov x27, x1
+
+        uint64_t gpc = pc;
+        bool terminated = false;
+        std::vector<size_t> early_exit_jumps;
+
+        for (uint32_t insn : blk.insns) {
+            uint64_t next_gpc = gpc + 4;
+            if (insn == 0xD503201F || (insn & 0xFFFFF01F) == 0xD503201F) {
+                // NOP / PACIASP / AUTIASP -> elided
+            } else if ((insn & 0x1F800000) == 0x12800000 && (insn & 0x1F) < 31) {
+                // MOVZ / MOVN / MOVK
+                bool is64 = (insn >> 31) & 1;
+                uint32_t opc = (insn >> 29) & 3;
+                uint32_t hw = (insn >> 21) & 3;
+                uint32_t imm16 = (insn >> 5) & 0xFFFF;
+                uint32_t rd = insn & 0x1F;
+                size_t off = offsetof(CpuContext, x) + rd * 8;
+                if (opc == 3) emit_ldr_ctx(code, 9, off);
+                uint32_t base_op = (opc == 2) ? 0x52800000u : (opc == 0) ? 0x12800000u : 0x72800000u;
+                emit32(code, (is64 ? 0x80000000u : 0u) | base_op | (hw << 21) | (imm16 << 5) | 9u);
+                emit_str_ctx(code, 9, off);
+            } else if ((insn & 0x1F000000) == 0x10000000 && (insn & 0x1F) < 31) {
+                // ADR / ADRP
+                bool is_adrp = (insn >> 31) & 1;
+                uint32_t rd = insn & 0x1F;
+                uint64_t immlo = (insn >> 29) & 3;
+                uint64_t immhi = (insn >> 5) & 0x7FFFF;
+                int64_t imm = sign_extend((immhi << 2) | immlo, 21);
+                uint64_t val = is_adrp ? ((gpc & ~0xFFFULL) + (imm << 12)) : (gpc + imm);
+                emit_mov64(code, 9, val);
+                emit_str_ctx(code, 9, offsetof(CpuContext, x) + rd * 8);
+            } else if ((insn & 0xFFE0001F) == 0xD4000001) {
+                // SVC #imm16: update pc = next_gpc, call cinna_arm64_jit_on_svc(jit, imm), exit block
+                uint32_t imm = (insn >> 5) & 0xFFFF;
+                emit_mov64(code, 9, next_gpc);
+                emit_str_ctx(code, 9, offsetof(CpuContext, pc));
+                emit32(code, 0xAA1B03E0u); // mov x0, x27
+                emit32(code, 0x52800001u | (imm << 5)); // movz w1, #imm
+                emit_mov64(code, 10, reinterpret_cast<uint64_t>(&cinna_arm64_jit_on_svc));
+                emit32(code, 0xD63F0140u); // blr x10
+                terminated = true;
+                break;
+            } else {
+                // Fallback for memory/branch/complex instructions: set ctx.pc = gpc, call step_insn_public
+                emit_mov64(code, 9, gpc);
+                emit_str_ctx(code, 9, offsetof(CpuContext, pc));
+                emit32(code, 0xAA1B03E0u); // mov x0, x27
+                emit32(code, 0x52800001u | ((insn & 0xFFFFu) << 5)); // movz w1, #lo
+                emit32(code, 0x72A00001u | (((insn >> 16) & 0xFFFFu) << 5)); // movk w1, #hi
+                emit_mov64(code, 10, reinterpret_cast<uint64_t>(&cinna_arm64_jit_step_fallback));
+                emit32(code, 0xD63F0140u); // blr x10
+                early_exit_jumps.push_back(code.size());
+                emit32(code, 0x34000000u); // cbz w0, epilogue (patched below)
+            }
+            gpc = next_gpc;
+        }
+
+        if (!terminated) {
+            // If last instruction wasn't a branch/fallback that updated pc, ensure pc = gpc?
+            // Note: all block terminators other than SVC go through fallback which updates ctx.pc,
+            // and if block hit kMaxBlockInsns without terminator, update ctx.pc = gpc.
+            if (blk.insns.empty() || !is_block_terminator(blk.insns.back())) {
+                emit_mov64(code, 9, gpc);
+                emit_str_ctx(code, 9, offsetof(CpuContext, pc));
+            }
+        }
+
+        size_t epilogue_idx = code.size();
+        for (size_t jidx : early_exit_jumps) {
+            int32_t rel = static_cast<int32_t>(epilogue_idx - jidx);
+            code[jidx] = 0x34000000u | (static_cast<uint32_t>(rel & 0x7FFFF) << 5);
+        }
+
+        emit32(code, 0xA94173FBu); // ldp x27, x28, [sp, #16]
+        emit32(code, 0xA8C27BFDu); // ldp x29, x30, [sp], #32
+        emit32(code, 0xD65F03C0u); // ret
+
+        size_t bytes = code.size() * sizeof(uint32_t);
         if (uint8_t* rw = jit_region_->alloc_rw(bytes, 16)) {
             JitWxManager::write_begin(*jit_region_, rw, bytes);
-            // Native arm64-to-arm64 block emission hook (Henge-style same-arch DBT).
+            std::memcpy(rw, code.data(), bytes);
             blk.native_rx = jit_region_->to_rx(rw);
             JitWxManager::write_end(*jit_region_, rw, bytes);
         }
@@ -530,6 +645,15 @@ void Arm64Jit::run() {
             if (on_fault) on_fault(ctx_.pc, ctx_.pc, "prefetch_abort");
             break;
         }
+#if defined(__aarch64__)
+        if (blk->native_rx) {
+            using BlockFn = void (*)(CpuContext*, Arm64Jit*);
+            auto fn = reinterpret_cast<BlockFn>(blk->native_rx);
+            fn(&ctx_, this);
+            insn_count += blk->insn_count;
+            continue;
+        }
+#endif
         for (uint32_t insn : blk->insns) {
             if (halted_.load(std::memory_order_acquire)) break;
             ++insn_count;

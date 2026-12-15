@@ -1,0 +1,75 @@
+#ifndef HENGEVM_DT_FIXUP_H
+#define HENGEVM_DT_FIXUP_H
+
+#include <stdint.h>
+
+#include "platform.h"
+
+/* The guest's device tree hardcodes two identity strings the config region
+   cannot reach: /product/product-name ("Apple Virtual Machine 1", the About
+   This Mac title and System Information's Model Name) and the root `model`
+   ("VirtualMac2,1", hw.model and the Model Identifier). iBoot verifies the
+   tree's signature once when it loads it, then fixes it up in place (serial,
+   MACs, memory: the firmware's placeholders are sized for exactly that) and
+   hands the same buffer to the kernel. While iBoot runs, this rewrites those
+   two strings in guest RAM the same way. Nothing on disk changes.
+
+   The window is iBoot's run: once the kernel has copied the tree into the
+   IORegistry, editing the blob no longer reaches userspace. Two ways in: a
+   magic scan of guest RAM early on, and — precise — the exact tree boot_args
+   names (hv_dt_fixup_tree), re-patched every tick until the GPU draws, which
+   catches a tree iBoot only finalises at the handoff. */
+
+/* Copies the strings (NULL or empty: leave that one alone). Returns 1 if there
+   is anything to do. ram is the guest's RAM (ram_base its physical base, for
+   reading boot_args pointers), which the scan reads and writes. The board
+   identifier rewrites the root node's `compatible` list's first entry (and the
+   tree's target-type); its family entry is left as the firmware wrote it. A model
+   with its own notched panel also gets the product node's display identity
+   (partially-occluded-display, artwork-device-subtype, artwork-scale-factor,
+   front-cam-offset-from-center, has-round-cornered-mac-display, oled-display,
+   supports-burnin-mitigation) -- the values a real notched Mac's tree carries,
+   which macOS reads for the taller menu bar / Dynamic Island (see
+   display_identity_prop and the /product insert in dt_fixup.c). Slots the tree
+   already carries are set in place anywhere; missing keys are inserted only
+   on the finished tree boot_args names, never on a copy iBoot is still
+   building in iBootStage1 (the inserts move the tree's tail by about
+   296 bytes, and 30814ab scoped them to the finished tree for that; the root's
+   rom, 44 bytes, follows the same rule -- see hv_dt_fixup_set_identity). All of
+   /product's display identity writes are gated by hv_dt_fixup_set_display_identity()
+   (the Mac's own switch; on when it is not called). Resolution, the selected
+   mode and the display page are untouched either way. */
+int hv_dt_fixup_start(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, const char *product_name, const char *model_id,
+                      const char *soc_name, const char *board_id);
+
+/* The rest of the machine's identity (devices/platform.c), written into the tree's own properties
+   when the firmware's tree has them: serial-number, mlb-serial-number and model-number as strings
+   (only into a slot with room for the value), system-id as sixteen bytes, and rom as six bytes
+   (the primary interface's address, the same one the NIC card reports). The rom is the one
+   property no firmware tree carries (checked against DeviceTree.vma2macosap and a real Mac's
+   DeviceTree.j714sap in the macOS 27.2 restore image: the address lives only as /chosen's
+   mac-address-ethernet0 syscfg reference, resolved in place by iBoot at finalize), so where no
+   slot is carried the finished tree boot_args names gains one -- the same rule, and the same
+   grow_final_only gate, as /product's display identity insert -- and no other tree is touched.
+   A tree with a rom slot keeps it, set in place. The installer keeps the stock identity. Call
+   before hv_dt_fixup_start; it applies to that start only, so a later machine does not inherit it. */
+void hv_dt_fixup_set_identity(const HvPlatformId *id);
+/* Whether /product's display identity is written at all for the next start (the
+   per-Mac switch in the app's machine settings). One shot, like the identity
+   above: start() takes it, and a start with no call writes it, as before. */
+void hv_dt_fixup_set_display_identity(int enabled);
+/* Start the background scan thread (does not stall the guest's CPU). */
+void hv_dt_fixup_run(void);
+/* One synchronous pass (tests; the thread calls this too). */
+void hv_dt_fixup_poll(void);
+/* The exact tree boot_args names, as a RAM offset and length: the final blob
+   iBoot hands the kernel. Re-patched every poll until hv_dt_fixup_stop.
+   Returns 1 if it took the address (a valid tree is there). */
+int hv_dt_fixup_tree(uint64_t offset, uint64_t len);
+/* The guest's GPU has drawn: the kernel has the tree in its registry now.
+   Logs what became of the rewrite. */
+void hv_dt_fixup_stop(void);
+/* Rewrites one blob in place; returns how many strings changed. (Also tests.) */
+int hv_dt_fixup_blob(uint8_t *blob, uint64_t avail);
+
+#endif

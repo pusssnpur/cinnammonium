@@ -1,0 +1,1209 @@
+#include "vm.h"
+#include "pvg_lite.h"
+
+#include <TargetConditionals.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
+#include <errno.h>
+#include <mach/mach_time.h>
+#include <os/lock.h>
+#include <stdatomic.h>
+#include <pthread.h>
+#include <pthread/qos.h>
+#include <signal.h>
+#include <sys/ucontext.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <time.h>
+
+#include "usb_host.h"
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "audio_mac.h"
+#include "dispatch.h"
+#include "dt_fixup.h"
+#include "legacy_vmm.h"
+#include "mmu.h" /* hv_wc_gate_set: the walk cache opens at the guest's first frame */
+#include "trans_cache.h" /* the persistent cache's env paths, written out while the Mac runs */
+#include "platform.h" /* the identities the guest is given (dt_fixup.h includes it too) */
+#include "net_slirp.h"
+#include "sysreg.h"
+#include "native_touch.h"
+
+static HvMachine m;
+static HvCpu cpus[HV_MAX_CPUS]; /* the board takes them as an array */
+static int ncpus = 1;
+static int pointer_mode = HV_POINTER_TRACKPAD;
+static HvVmapple board = {.ram_fd = -1};
+static _Atomic int input_stopping = 1;
+static void stop_pointer(void);
+/* UI display changes may arrive before or during the background machine creation. */
+static os_unfair_lock display_lock = OS_UNFAIR_LOCK_INIT;
+static CFTypeRef display_layer;
+static int display_layer_set;
+static _Atomic(HvPvgLite *) display_pvg; /* published only when the board is ready */
+/* The walk cache's gate (HV_WC, mmu.c) was opened: this boot has drawn. */
+static int wc_gate_on;
+/* 1 while the refresh thread runs (see refresh_loop): board_poll is the fallback when it could not
+   be made, and has to know before it reaches the thread's definition below. */
+static int refresh_started;
+static HvDisk disk = {.fd = -1, .wfd = -1}, aux = {.fd = -1, .wfd = -1};
+static int machine_created, signals_installed;
+static uint64_t boot_args_offset;
+static double boot_last_scan;
+static int net_on;
+static int dt_fixup_on;
+static void (*extra_poll)(void);
+static void (*exit_cb)(int);
+static pthread_t secondary_threads[HV_MAX_CPUS], kicker;
+static int secondary_started[HV_MAX_CPUS], kicker_started;
+static _Atomic int kicker_stopped, kicker_waiting;
+static pthread_mutex_t kicker_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t kicker_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t primary_thread;
+static int primary_started, cpu0_ours, sound_on;
+/* Instant resume: a pause stops the CPUs and quiets the devices without taking the machine apart. */
+static pthread_mutex_t pause_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pause_cv = PTHREAD_COND_INITIALIZER;
+static int pause_state; /* 0 running, 1 pausing, 2 paused, 3 it stopped instead */
+static int pause_clean; /* paused with nothing in flight: it can be saved */
+static int run_ended;   /* CPU 0's thread is on its way out for good: nothing will finish a pause */
+static uint64_t paused_counter; /* the guest's virtual counter when its CPUs stopped */
+static int64_t paused_wall_ns;  /* and the wall clock then */
+static _Atomic int nudge_after_start; /* resumed: tell the guest someone is here as soon as it runs */
+
+HvMachine *hv_vm_machine(void) { return &m; }
+HvVmapple *hv_vm_board(void) { return &board; }
+HvCpu *hv_vm_cpu(int index) { return index >= 0 && index < ncpus ? &cpus[index] : NULL; }
+int hv_vm_ncpus(void) { return ncpus; }
+
+/* arm64 boot_args: {u16 Revision, u16 Version, u64 virtBase, physBase, memSize,
+   topOfKernelData, Video {baseAddr, display, rowBytes, width, height, depth}, ...}.
+   Found by scanning page starts for one whose physBase is the RAM base. */
+int hv_vm_boot_display(HvBootDisplay *d) {
+    /* What the guest's GPU has drawn, once it has drawn anything. */
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    if (!pvg) return -1;
+    const uint8_t *frame;
+    uint32_t fw, fh;
+    if (hv_pvg_lite_frame(pvg, &frame, &fw, &fh) == 0) {
+        d->pixels = (uint8_t *)frame;
+        d->width = fw, d->height = fh, d->stride = fw * 4;
+        return 0;
+    }
+    uint8_t *ram = board.ram;
+    uint64_t size = board.ram_size;
+    if (!ram) return -1;
+    for (int pass = 0; pass < 2; pass++) {
+        if (!boot_args_offset || pass) {
+            /* A full scan at most every 2 s; boot_args sits low in RAM
+               (iBoot puts it near 0x78ed0000), so the first GB is enough. */
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            double now = ts.tv_sec + ts.tv_nsec * 1e-9;
+            if (now - boot_last_scan < 2) return -1;
+            boot_last_scan = now;
+            if (pass && boot_args_offset) boot_args_offset = 0;
+            uint64_t limit = size < (1ull << 30) ? size : 1ull << 30;
+            for (uint64_t off = 0; off + 0x1000 <= limit && !boot_args_offset; off += 0x4000) {
+                const uint64_t *q = (const uint64_t *)(ram + off);
+                const uint16_t *h = (const uint16_t *)(ram + off);
+                if (h[0] < 2 || h[0] > 3 || h[1] < 1 || h[1] > 3) continue; /* boot_args: revision, version */
+                if (q[1] >> 40 != 0xfffffe || q[2] < VMAPPLE_MEM || q[2] >= VMAPPLE_MEM + size || q[3] == 0 || q[3] > size) continue;
+                uint64_t base = q[5], row = q[7], w = q[8], hh = q[9], depth = q[10];
+                if (w < 320 || w > 8192 || hh < 200 || hh > 8192 || row < w * 4 || (depth & 0xff) != 32) continue;
+                if (base < VMAPPLE_MEM || base - VMAPPLE_MEM + row * hh > size) continue;
+                boot_args_offset = off;
+            }
+        }
+        if (!boot_args_offset) return -1;
+        const uint64_t *q = (const uint64_t *)(ram + boot_args_offset);
+        uint64_t base = q[5], row = q[7], w = q[8], hh = q[9];
+        if (q[1] >> 40 == 0xfffffe && w >= 320 && w <= 8192 && hh >= 200 && hh <= 8192 && base >= VMAPPLE_MEM &&
+            base - VMAPPLE_MEM + row * hh <= size) {
+            d->pixels = ram + (base - VMAPPLE_MEM);
+            d->width = (uint32_t)w, d->height = (uint32_t)hh, d->stride = (uint32_t)row;
+            return 0;
+        }
+    }
+    return -1;
+}
+void hv_vm_set_poll(void (*poll)(void)) { extra_poll = poll; }
+
+const char *hv_vm_reason_name(int r) {
+    switch (r) {
+    case HV_EXIT_HALT: return "halt";
+    case HV_EXIT_WFI: return "wfi with nothing to wake it";
+    case HV_EXIT_UNSUPPORTED: return "unsupported";
+    case HV_EXIT_FAULT_LOOP: return "fault on the exception vector";
+    default: return "other";
+    }
+}
+
+/* What port 2's touch screen sends, and how often that has been re-checked. The host
+   owns this because only the host can see whether the guest's helper has a USB
+   touchscreen ready: its digitizer contacts need a display UUID that the helper writes
+   from inside the guest, while the absolute-pointer face needs nothing at all. */
+static int touch_native, touch_native_tick;
+
+/* Host-side device work on CPU 0's thread each tick. */
+static void board_poll(void) {
+    if (extra_poll) extra_poll();
+    /* Every sixteenth tick is often enough for a mode that changes once a session. */
+    if (board.usb && !(touch_native_tick++ & 15)) {
+        int native = hv_native_touch_status() == HV_TOUCH_READY;
+        if (native != touch_native) { touch_native = native; hv_xhci_set_native_touch(board.usb, native); }
+    }
+    if (dt_fixup_on) {
+        /* The identity scan runs on its own thread (dt_fixup.c). Once the guest's
+           GPU has drawn, the kernel has the tree in its registry: stop. */
+        if (hv_vm_gpu_frames() > 0) {
+            hv_dt_fixup_stop();
+            dt_fixup_on = 0;
+        }
+    }
+    if (!wc_gate_on && hv_vm_gpu_frames() > 0) {
+        /* The first frame: iBoot is over, and the walk cache (HV_WC) may answer.
+           Before it, the cache stays shut -- iBootStage1 builds its tables in
+           place, and its memory served stage 1 a stale walk (the macOS 27
+           `1e87eca99c7dc29:8117` panic; see mmu.c's hv_wc_gate). */
+        hv_wc_gate_set(1);
+        wc_gate_on = 1;
+    }
+    if (net_on) hv_net_poll();
+    /* Only if the refresh thread could not be made: the display still has to keep time. */
+    if (!refresh_started) hv_pvg_lite_refresh(board.pvg);
+}
+
+static int touch_usb_connect(void *context, int connected) { return hv_xhci_touchscreen_connect(context, connected); }
+static int touch_usb_connected(void *context) { return hv_xhci_touchscreen_connected(context); }
+static int touch_usb_report(void *context, const uint8_t report[32]) { return hv_xhci_touchscreen_report(context, report); }
+static void touch_usb_keepalive(void *context) { hv_xhci_touchscreen_keepalive(context); }
+static int touch_usb_mapped(void *context) { return hv_xhci_touchscreen_mapped(context); }
+
+static int fail(char *err, size_t n, const char *msg) {
+    if (err && n) snprintf(err, n, "%s", msg);
+    return -1;
+}
+
+/* A branch landing where no translation is (an illegal instruction, or a fault
+   fetching one): say where, and which direct branches in translated code lead
+   there, for a crash report cannot. */
+static struct sigaction prior_ill, prior_bus, prior_segv;
+static void on_ill(int sig, siginfo_t *info, void *ctx) {
+    ucontext_t *uc = ctx;
+    uint64_t pc = uc->uc_mcontext->__ss.__pc, rx = (uint64_t)(uintptr_t)m.jit.base, size = (uint64_t)m.jit.capacity * 4;
+    uint64_t used = (uint64_t)hv_jit_extent(&m.jit) * 4;
+    int in_rx = pc >= rx && pc < rx + size;
+    int fetch = (uint64_t)(uintptr_t)info->si_addr == pc;
+    if (sig == SIGILL || in_rx || fetch) {
+        fprintf(stderr, "hengevm: signal %d in translated code: pc %llx (rx %llx size %llx used %llx, pc is rx%+lld), full flushes %llu, evictions %llu, lr %llx, addr %p\n",
+                sig, (unsigned long long)pc, (unsigned long long)rx, (unsigned long long)size, (unsigned long long)used, (long long)(pc - rx),
+                (unsigned long long)m.stats.block_flushes, (unsigned long long)m.stats.evictions, (unsigned long long)uc->uc_mcontext->__ss.__lr, info->si_addr);
+        for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%llx%c", i, (unsigned long long)uc->uc_mcontext->__ss.__x[i], i % 6 == 5 ? '\n' : ' ');
+        fprintf(stderr, "\n");
+        fprintf(stderr, "sp=%llx ram %llx size %llx\n", (unsigned long long)uc->uc_mcontext->__ss.__sp, (unsigned long long)(uintptr_t)board.ram, (unsigned long long)board.ram_size);
+        {
+            uint64_t x7 = uc->uc_mcontext->__ss.__x[7], x28 = uc->uc_mcontext->__ss.__x[28];
+            if (x7 >= x28 && x7 < x28 + sizeof(HvCpu)) {
+                const uint64_t *ent = (const uint64_t *)(uintptr_t)(x7 + 0x500);
+                fprintf(stderr, "tlb entry at +%llx:", (unsigned long long)(x7 - x28));
+                for (int i = 0; i < 16; i++) fprintf(stderr, " %llx", (unsigned long long)ent[i]);
+                fprintf(stderr, "\n");
+            }
+        }
+        for (int i = 0; i < ncpus; i++)
+            fprintf(stderr, "  cpu %d: guest pc %llx el%u miss site %llx\n", i, (unsigned long long)cpus[i].pc, cpus[i].el, (unsigned long long)cpus[i].miss_site);
+        { /* Which translated block owns the code it is running (its slow path may run past its end). */
+            HvBlock *blk = hv_block_at(&m, (uint32_t *)(uintptr_t)pc);
+            if (blk) fprintf(stderr, "  owning block: va %llx flags %x, %u insns, gen %u, code at rx+%llx, pc is rx%+lld into it\n",
+                             (unsigned long long)blk->va, blk->flags, blk->ninsns, blk->jit_gen,
+                             (unsigned long long)((uint64_t)(uintptr_t)blk->code - rx), (long long)((int64_t)(pc - (uint64_t)(uintptr_t)blk->code)));
+        }
+        if (in_rx) { /* the code it ran up to here, as it stands */
+            uint64_t from = pc - 0x300 < rx ? rx : pc - 0x300;
+            fprintf(stderr, "  words from rx+%llx:", (unsigned long long)(from - rx));
+            for (uint64_t at = from; at < pc + 0x600 && at < rx + size; at += 4) {
+                if (((at - from) & 0x1f) == 0) fprintf(stderr, "\n   ");
+                fprintf(stderr, " %08x", *(const uint32_t *)(uintptr_t)at);
+            }
+            fprintf(stderr, "\n");
+        }
+        { /* x15 after a chained exit's check: the literal it loaded. Which exits, and where do they go now? */
+            uint64_t x15 = uc->uc_mcontext->__ss.__x[15];
+            const uint32_t *w15 = (const uint32_t *)(uintptr_t)rx;
+            uint64_t n15 = used / 4 < m.jit.capacity ? used / 4 : m.jit.capacity;
+            int shown = 0;
+            for (uint64_t k = 0; k + 8 < n15 && shown < 12; k++) {
+                if ((w15[k] & 0xff00001fu) != 0x5800000fu) continue; /* ldr x15, literal */
+                int64_t lo = (int64_t)(int32_t)(w15[k] << 8) >> 13;
+                uint64_t at = k + (uint64_t)lo;
+                if (at + 1 >= n15) continue;
+                uint64_t lit = w15[at] | (uint64_t)w15[at + 1] << 32;
+                if (lit != x15) continue;
+                /* eor x6; orr; cbnz; B */
+                uint32_t b = w15[k + 4];
+                if ((b & 0xfc000000u) != 0x14000000u) continue;
+                int64_t off = (int64_t)(b << 6) >> 6;
+                fprintf(stderr, "  exit at rx+%llx: B word %08x to rx+%llx\n", (unsigned long long)(k + 4) * 4, b, (unsigned long long)((int64_t)(k + 4) + off) * 4);
+                shown++;
+            }
+        }
+        { /* Who branches there? Runs even when the pc is inside the used region:
+             the words a slow path ran past are literal-pool data within it. */
+            const uint32_t *w = (const uint32_t *)(uintptr_t)rx;
+            int found = 0;
+            uint64_t words = used / 4 < m.jit.capacity ? used / 4 : m.jit.capacity;
+            for (uint64_t k = 0; k < words && found < 8; k++) {
+                uint32_t i = w[k];
+                int64_t off;
+                if ((i & 0x7c000000u) == 0x14000000u) off = (int64_t)(i << 6) >> 6;
+                else if ((i & 0xff000010u) == 0x54000000u || (i & 0x7e000000u) == 0x34000000u) off = (int64_t)(int32_t)(i << 8) >> 13;
+                else if ((i & 0x7e000000u) == 0x36000000u) off = (int64_t)(int32_t)(i << 13) >> 18;
+                else continue;
+                if (rx + k * 4 + (uint64_t)(off * 4) != pc && rx + k * 4 + (uint64_t)(off * 4) != pc - 4) continue;
+                found++;
+                fprintf(stderr, "  branch at rx+%llx (word %08x) leads there; around it:", (unsigned long long)k * 4, i);
+                for (int64_t d = -6; d <= 3; d++)
+                    if ((int64_t)k + d >= 0 && (uint64_t)((int64_t)k + d) < words) fprintf(stderr, " %08x", w[k + d]);
+                fprintf(stderr, "\n");
+            }
+            if (!found) fprintf(stderr, "  no direct branch in %llu MB of code leads there\n", (unsigned long long)(used >> 20));
+            /* Which slot or cache entry holds it? */
+            for (uint32_t k = 0; k < m.max_slots; k++)
+                if (m.slots && m.slots[k] == pc) fprintf(stderr, "  chain slot %u holds it\n", k);
+        }
+        fflush(stderr);
+    }
+    struct sigaction *prior = sig == SIGILL ? &prior_ill : sig == SIGBUS ? &prior_bus : &prior_segv;
+    sigaction(sig, prior, NULL);
+}
+
+void (*hv_prof_register)(void);
+
+void hv_vm_set_display_layer(void *layer) {
+    CFTypeRef retained = layer ? CFRetain(layer) : NULL;
+    os_unfair_lock_lock(&display_lock);
+    CFTypeRef previous = display_layer;
+    display_layer = retained;
+    display_layer_set = 1;
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    if (pvg) hv_pvg_lite_set_layer(pvg, layer);
+    os_unfair_lock_unlock(&display_lock);
+    if (previous) CFRelease(previous);
+}
+
+uint64_t hv_vm_gpu_frames(void) {
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    return pvg ? hv_pvg_lite_gpu_frames(pvg) : 0;
+}
+
+uint64_t hv_vm_display_swaps(void) {
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    return pvg ? hv_pvg_lite_swaps(pvg) : 0;
+}
+
+uint64_t hv_vm_display_refreshes(void) {
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    return pvg ? hv_pvg_lite_vblanks(pvg) : 0;
+}
+
+static void start_refresh(void);
+static void stop_refresh(void);
+static void start_cache_saver(void);
+static void stop_cache_saver(void);
+
+/* The persistent translation cache, written out while the Mac runs. A Mac that is killed -- the
+   app swiped away, jetsam, a device shutting down -- never reaches hv_vm_destroy, so waiting for
+   the end to write meant a boot's translation was lost exactly when the next start would have
+   wanted it most. Two callers: a timer (HV_TRANS_CACHE_SAVE_SEC, 300 s by default) and the app
+   going to the background. The dump copies under the cache's own lock and writes beside the file,
+   so a write cut short leaves the previous cache whole. */
+static pthread_mutex_t cache_save_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t cache_thread;
+static int cache_started;
+static volatile int cache_stopped;
+/* Cleared, under cache_save_mu, before the machine is torn down: a save that arrives from the app
+   while the Mac stops (the background call and a shutdown can be the same moment) waits for the
+   mutex, finds this at zero and touches nothing. */
+static int cache_available;
+
+void hv_vm_trans_cache_save(void) {
+    if (!machine_created) return;
+    const char *path = hv_trans_cache_dump_env();
+    if (!path) return;
+    pthread_mutex_lock(&cache_save_mu);
+    if (cache_available) hv_machine_trans_cache_save(&m, path);
+    pthread_mutex_unlock(&cache_save_mu);
+}
+
+/* The condvar a stop signals, so the saver sleeps the whole interval in one wait instead of
+   waking 100 times a second to count seconds (which is what it did). */
+static pthread_mutex_t cache_wait_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cache_wait_cv = PTHREAD_COND_INITIALIZER;
+
+static void *cache_loop(void *unused) {
+    (void)unused;
+    const char *v = getenv("HV_TRANS_CACHE_SAVE_SEC");
+    int every = v ? atoi(v) : 300; /* seconds; 0: only when the machine ends or the app goes away */
+    if (every <= 0) return NULL;
+    pthread_mutex_lock(&cache_wait_mu);
+    while (!cache_stopped) {
+        struct timespec due;
+        clock_gettime(CLOCK_REALTIME, &due);
+        due.tv_sec += every;
+        while (!cache_stopped && pthread_cond_timedwait(&cache_wait_cv, &cache_wait_mu, &due) != ETIMEDOUT) {}
+        if (cache_stopped) break;
+        pthread_mutex_unlock(&cache_wait_mu);
+        hv_vm_trans_cache_save();
+        pthread_mutex_lock(&cache_wait_mu);
+    }
+    pthread_mutex_unlock(&cache_wait_mu);
+    return NULL;
+}
+
+static void start_cache_saver(void) {
+    cache_stopped = 0;
+    pthread_mutex_lock(&cache_save_mu);
+    cache_available = m.trans_cache.recording;
+    pthread_mutex_unlock(&cache_save_mu);
+    cache_started = m.trans_cache.recording && pthread_create(&cache_thread, NULL, cache_loop, NULL) == 0;
+}
+
+static void stop_cache_saver(void) {
+    if (!cache_started) return;
+    pthread_mutex_lock(&cache_wait_mu);
+    cache_stopped = 1;
+    pthread_cond_signal(&cache_wait_cv);
+    pthread_mutex_unlock(&cache_wait_mu);
+    pthread_join(cache_thread, NULL);
+    cache_started = 0;
+}
+
+int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
+    if (machine_created) return fail(err, errlen, "The previous machine has not been released.");
+    if (primary_started) {
+        pthread_join(primary_thread, NULL);
+        primary_started = 0;
+    }
+    if (!c->rom || !c->disk || !c->aux) return fail(err, errlen, "The ROM, disk and auxiliary storage are all needed.");
+    machine_created = 1;
+    /* A new boot starts with the walk cache's gate shut: only this boot's first
+       drawn frame opens it (board_poll). */
+    hv_wc_gate_set(0);
+    wc_gate_on = 0;
+    struct sigaction ill = {.sa_flags = SA_SIGINFO | SA_ONSTACK};
+    ill.sa_sigaction = on_ill;
+    if (!signals_installed) {
+        sigaction(SIGILL, &ill, &prior_ill);
+        sigaction(SIGBUS, &ill, &prior_bus);
+        sigaction(SIGSEGV, &ill, &prior_segv);
+        signals_installed = 1;
+    }
+    signal(SIGPIPE, SIG_IGN); /* a guest connection closing at the far end must not end the machine */
+    if (hv_disk_open(&disk, c->disk, 0, 0) != 0) return fail(err, errlen, "Cannot open the disk image.");
+    if (hv_disk_open(&aux, c->aux, c->aux_offset ? c->aux_offset : 16384, 0) != 0)
+        return fail(err, errlen, "Cannot open the auxiliary storage.");
+    size_t jit = c->jit_bytes ? c->jit_bytes : (size_t)768 << 20;
+    int r = c->jit_rx ? hv_machine_init_jit(&m, c->jit_rx, c->jit_rw, jit) : hv_machine_init(&m, jit);
+    if (r != 0) return fail(err, errlen, "Cannot set up the JIT region.");
+    m.log = c->log;
+    m.gen_checks = getenv("HV_JIT_POISON") != NULL;
+    if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
+    ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
+    m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
+    /* The identity this Mac reports (devices/platform.c): a Mac Apple shipped, in the ten-character
+       serial form, with the board serial, UUID, model number and ROM that go with it, all from the
+       ECID. The NIC reports the same address the ROM does, so the two cannot disagree. */
+    uint8_t mac[6];
+    hv_platform_mac_from_ecid(c->ecid, mac);
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, c->ecid, mac, c->serial);
+    /* The model chosen in About This Mac is the machine's identity for the config region and the
+       device tree, not only a name in the settings: the profile supplies the product name and the
+       chip, and the DT walk rewrites the tree's model and product-name with them. Before this the
+       tree kept the ECID's profile (Mac13,1 / Mac Studio) even when the picker said Mac17,13. */
+    if (c->model && *c->model) hv_platform_model(&id, c->model);
+    if (c->product_name && *c->product_name)
+        snprintf(id.product_name, sizeof id.product_name, "%s", c->product_name);
+    if (c->soc_name && *c->soc_name)
+        snprintf(id.soc_name, sizeof id.soc_name, "%s", c->soc_name);
+    HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed,
+                       .omit_sound_device = c->omit_sound_device, .serial = id.serial,
+                       .model = id.model, .soc_name = id.soc_name};
+    memcpy(cfg.mac_en0, mac, 6);
+    /* The other addresses the firmware hands the guest: distinct, stable, and the Wi-Fi one is what
+       the legacy NAC signing path reads even when the guest uses Ethernet. */
+    if (!c->installer) {
+        uint8_t *other[3] = {cfg.mac_en1, cfg.mac_wifi0, cfg.mac_bt0};
+        for (unsigned i = 0; i < 3; i++) {
+            memcpy(other[i], mac, 6);
+            other[i][5] ^= (uint8_t)(i + 1);
+        }
+    }
+    if (c->installer) cfg.run_installer1 = cfg.run_installer2 = 1;
+    if (getenv("HV_RUN_INSTALLER")) { /* experiment: "a,b" for the two installer words */
+        unsigned a = 0, b2 = 0;
+        sscanf(getenv("HV_RUN_INSTALLER"), "%u,%u", &a, &b2);
+        cfg.run_installer1 = a, cfg.run_installer2 = b2;
+    }
+    {
+        char uuid[37];
+        hv_platform_uuid_text(id.uuid, uuid);
+        fprintf(stderr, "hengevm: platform: %s (%s, %s), serial %s, board %s, model number %s, uuid %s, rom %02x:%02x:%02x:%02x:%02x:%02x%s\n",
+                id.model, id.product_name, id.soc_name, id.serial, id.mlb, id.model_number, uuid,
+                id.rom[0], id.rom[1], id.rom[2], id.rom[3], id.rom[4], id.rom[5],
+                c->installer ? " (an install keeps the firmware's own in the tree)" : "");
+    }
+    if (hv_vmapple_create(&board, &m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, &disk, &aux, &cfg, mac) != 0)
+        return fail(err, errlen, "Cannot build the machine (not enough memory for the guest's RAM?).");
+    if (board.usb) hv_xhci_set_pointer_mode(board.usb, pointer_mode);
+    touch_native = 0; /* a new controller starts on the absolute-pointer face */
+    if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
+    if (board.usb && board.usb->ts_enabled) {
+        HvNativeTouchUSB transport = {board.usb, touch_usb_connect, touch_usb_connected, touch_usb_report, touch_usb_keepalive, touch_usb_mapped};
+        hv_native_touch_set_usb(&transport);
+    }
+    hv_vmapple_reset_cpu(&board);
+    hv_legacy_vmm_configure(&m); /* account compatibility: on for every guest the policy knows */
+    hv_dt_fixup_set_identity(c->installer ? NULL : &id); /* the tree's own properties, if it has them */
+    hv_dt_fixup_set_display_identity(!c->omit_display_identity); /* the Mac's display identity switch */
+    /* The tree's model identifier and product name become the same Mac the config region names;
+       an app that asked for the device Henge runs on (reportHostIdentity) still wins. */
+    const char *product_name = c->product_name && *c->product_name ? c->product_name : id.product_name;
+    const char *model_id = c->model_id && *c->model_id ? c->model_id : id.model;
+    const char *soc_name = c->soc_name && *c->soc_name ? c->soc_name : id.soc_name;
+    const char *board_id = id.board_id[0] ? id.board_id : NULL;
+    /* A Mac whose model has its own screen (iMac, MacBook Pro) tells macOS its display is the
+       built-in one, which turns on the built-in display's behaviour; a Mac mini or Mac Studio
+       keeps an external screen, as a real one has none. HV_DISPLAY_EXTERNAL=1 puts the old
+       external answer back. */
+    if (board.pvg) {
+        int external = getenv("HV_DISPLAY_EXTERNAL") != NULL;
+        int builtin = !external && hv_platform_model_has_screen(model_id);
+        /* The model's own panel with it: its native pixels and physical size, and its
+           cut-out (notch / Dynamic Island), so the built-in answer carries the
+           geometry the taller menu bar and the island are laid out from. */
+        uint32_t mpx_w = 0, mpx_h = 0, mmm_w = 0, mmm_h = 0, mcut_w = 0, mcut_h = 0;
+        hv_platform_model_display(model_id, &mpx_w, &mpx_h, &mmm_w, &mmm_h, &mcut_w, &mcut_h);
+        hv_pvg_lite_set_builtin_display(builtin);
+        hv_pvg_lite_set_model_display(builtin ? mpx_w : 0, builtin ? mpx_h : 0,
+                                      builtin ? mmm_w : 0, builtin ? mmm_h : 0,
+                                      builtin ? mcut_w : 0, builtin ? mcut_h : 0);
+        /* The panel's DisplayID with it: macOS matches the built-in panel's description
+           (the cut-out included) by that identity. The page's mode list is untouched,
+           so the resolution and the selected mode stay as they were. */
+        uint32_t panel_id = builtin ? hv_platform_model_display_id(model_id) : 0;
+        hv_pvg_lite_set_display_id(panel_id);
+        fprintf(stderr, "hengevm: display: %s (%s), DisplayID %#x\n",
+                builtin ? "built-in" : "external", model_id, panel_id);
+    }
+    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, product_name, model_id, soc_name, board_id);
+    if (dt_fixup_on) hv_dt_fixup_run();
+    if (board.net && !c->no_net) {
+        if (hv_net_attach(&m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");
+        else net_on = 1;
+    }
+    sound_on = board.snd && !c->no_sound;
+    if (sound_on) hv_audio_attach(board.snd);
+    pause_state = 0;
+    board.poll = board_poll;
+    if (board.vusb && getenv("HV_VUSB_PROBE")) hv_usb_probe_start(board.vusb);
+    // The setter and publication share this lock: an older preboot target can
+    // never overwrite a monitor change made while the board was being built.
+    os_unfair_lock_lock(&display_lock);
+    if (display_layer_set && board.pvg) hv_pvg_lite_set_layer(board.pvg, (void *)display_layer);
+    atomic_store_explicit(&display_pvg, board.pvg, memory_order_release);
+    os_unfair_lock_unlock(&display_lock);
+    atomic_store(&input_stopping, 0);
+    start_refresh();
+    start_cache_saver();
+    return 0;
+}
+
+/* Set while the guest's CPU threads run, cleared when CPU 0 has finished with them. A restore writes
+   the display page and the device's own state between create and start, and a stopped machine's
+   board is about to go: the refresh pends interrupts, so it has to know neither is happening. It is
+   declared up here because the teardown below clears it before the refresh thread is stopped. */
+static volatile int machine_running;
+
+void hv_vm_destroy(void) {
+    if (primary_started && !pthread_equal(primary_thread, pthread_self())) {
+        pthread_join(primary_thread, NULL);
+        primary_started = 0;
+    }
+    if (!machine_created) return;
+    /* The bridge excludes readers. Unpublish the display before draining
+       queued GPU work; completion callbacks still need the GIC and RAM. */
+    os_unfair_lock_lock(&display_lock);
+    atomic_store_explicit(&display_pvg, NULL, memory_order_release);
+    os_unfair_lock_unlock(&display_lock);
+    stop_pointer();
+    machine_running = 0;
+    hv_native_touch_set_usb(NULL);
+    hv_net_detach();
+    net_on = 0;
+    hv_audio_detach();
+    if (dt_fixup_on) { /* the scan thread reads board.ram; it must be done before the RAM goes */
+        hv_dt_fixup_stop();
+        dt_fixup_on = 0;
+    }
+    /* Both threads touch the board and the cache: they end before either is torn down. A save that
+       is running finishes first, and one arriving after this finds nothing to save. */
+    stop_refresh();
+    pthread_mutex_lock(&cache_save_mu);
+    cache_available = 0;
+    pthread_mutex_unlock(&cache_save_mu);
+    stop_cache_saver();
+    hv_vmapple_destroy(&board);
+    hv_disk_close(&disk);
+    hv_disk_close(&aux);
+    hv_machine_free(&m); /* writes the translation cache one last time */
+    memset(cpus, 0, sizeof cpus);
+    ncpus = 0;
+    boot_args_offset = 0;
+    boot_last_scan = 0;
+    extra_poll = NULL;
+    machine_created = 0;
+    hv_wc_gate_set(0); /* the next boot starts with the walk cache's gate shut */
+    wc_gate_on = 0;
+}
+
+static int any_cpu_active(void) {
+    for (int i = 0; i < ncpus; i++)
+        if (__atomic_load_n(&m.percpu[i].active, __ATOMIC_SEQ_CST)) return 1;
+    return 0;
+}
+
+static void wake_kicker(void) {
+    if (!atomic_load(&kicker_waiting)) return;
+    pthread_mutex_lock(&kicker_mu);
+    pthread_cond_signal(&kicker_cv);
+    pthread_mutex_unlock(&kicker_mu);
+}
+
+static void stop_kicker(void) {
+    atomic_store(&kicker_stopped, 1);
+    wake_kicker();
+}
+
+/* The display's refresh runs here, not on a guest CPU's tick: a CPU can spend milliseconds inside
+   one chain of translations, and every frame the guest times from that refresh waited for it. The
+   poll path (hv_pvg_lite_poll) keeps the GPU channel work, which is device work for CPU 0. */
+static pthread_t refresh_thread;
+static volatile int refresh_stopped;
+
+static void *refresh_loop(void *unused) {
+    (void)unused;
+    /* Sleep to the refresh's own due time. This used to poll every 500 us -- twice the rate of the
+       fastest mode -- which is 2,000 wakeups a second for the life of the Mac doing nothing, and
+       battery the guest never gets back. The refresh tells us when the next one is due (one period
+       on from this one, on the clock the guest is handed at +68), so waiting until then is what the
+       poll was approximating. Waking a little early absorbs the scheduler's latency and the loop's
+       own "is it due yet" check then waits the remainder, which keeps a refresh on its time rather
+       than behind it; the bounds notice a display being turned on, a mode change, and a machine
+       stopping, none of which can wait 8 ms to be seen. */
+    while (!refresh_stopped) {
+        HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+        uint64_t due = 0;
+        if (pvg && machine_running && !hv_vm_paused()) due = hv_pvg_lite_refresh(pvg);
+        uint64_t now = mach_absolute_time();
+        uint64_t wait = due ? (due > now ? due - now : 0) : 20000000ull; /* no refresh to keep time for */
+        if (due && wait > 250000ull) wait -= 200000ull;
+        if (wait < 50000ull) wait = 50000ull;          /* a spurious early return must not spin */
+        if (wait > 20000000ull) wait = 20000000ull;    /* 20 ms: display off, stopped, a mode change */
+        mach_wait_until(now + wait);
+    }
+    return NULL;
+}
+
+static void start_refresh(void) {
+    refresh_stopped = 0;
+    refresh_started = pthread_create(&refresh_thread, NULL, refresh_loop, NULL) == 0;
+    if (!refresh_started) fprintf(stderr, "hengevm: display refresh: no thread; it runs on CPU 0's tick instead\n");
+}
+
+static void stop_refresh(void) {
+    if (!refresh_started) return;
+    refresh_stopped = 1;
+    pthread_join(refresh_thread, NULL);
+    refresh_started = 0;
+}
+
+static void *kicker_thread(void *unused) {
+    (void)unused;
+    unsigned kicks = 0;
+    while (!atomic_load(&kicker_stopped)) {
+        if (!any_cpu_active()) {
+            pthread_mutex_lock(&kicker_mu);
+            /* Publish before checking again so a CPU leaving WFI cannot miss this waiter. */
+            atomic_store(&kicker_waiting, 1);
+            while (!any_cpu_active() && !atomic_load(&kicker_stopped))
+                pthread_cond_wait(&kicker_cv, &kicker_mu);
+            atomic_store(&kicker_waiting, 0);
+            pthread_mutex_unlock(&kicker_mu);
+            if (atomic_load(&kicker_stopped)) break;
+        }
+        usleep(1000);
+        if (any_cpu_active()) {
+            /* CPU 0 keeps the device-poll floor every millisecond. The other CPUs need the QoS
+               and accounting visit, which every fourth millisecond is plenty for -- a kick a CPU
+               does not need is an exit and a dispatcher pass each, and four CPUs a thousand
+               times a second were most of the platform's idle wakeups (henge.log: kick all
+               800-1000/s, idle wakeups 27-31K/s). A CPU whose own timer has come due is kicked at
+               once: its timer is the dispatcher's to raise, and a run of chained blocks that has
+               not reached an exit would otherwise wait for the fourth. */
+            uint64_t now = mach_absolute_time();
+            int sample = !(++kicks & 3);
+            hv_machine_kick_cpu(&m, 0);
+            for (int i = 1; i < m.ncpus; i++) {
+                HvCpu *c = m.cpus[i];
+                if (c && (sample || (__atomic_load_n(&c->timer_due, __ATOMIC_RELAXED) &&
+                                     now >= __atomic_load_n(&c->timer_due, __ATOMIC_RELAXED))))
+                    hv_machine_kick_cpu(&m, i);
+            }
+            /* Which guest processes and QoS the CPUs run: --stats, and the efficiency cores' load (HvQos). */
+            if ((m.stats_interval || m.qos.on) && sample) hv_proc_sample_all(&m);
+        }
+    }
+    return NULL;
+}
+
+/* A thread that runs guest code. While a block runs its SP register holds the
+   guest's SP, a guest address, so the kernel must never push a signal frame
+   there: other threads take the asynchronous signals, and a handler that does
+   run here (a fault) gets a stack of its own. */
+static pthread_key_t stack_key;
+static pthread_once_t stack_key_once = PTHREAD_ONCE_INIT;
+static void free_cpu_stack(void *memory) {
+    stack_t disabled = {.ss_flags = SS_DISABLE};
+    sigaltstack(&disabled, NULL);
+    free(memory);
+}
+static void make_stack_key(void) { pthread_key_create(&stack_key, free_cpu_stack); }
+
+void hv_vm_prepare_cpu_thread(void) {
+    static __thread int done;
+    if (done) return;
+    done = 1;
+    if (hv_prof_register) hv_prof_register();
+    stack_t ss = {.ss_sp = malloc(1u << 16), .ss_size = 1u << 16, .ss_flags = 0};
+    if (ss.ss_sp) {
+        sigaltstack(&ss, NULL);
+        pthread_once(&stack_key_once, make_stack_key);
+        pthread_setspecific(stack_key, ss.ss_sp);
+    }
+    sigset_t set;
+    sigfillset(&set);
+    sigdelset(&set, SIGSEGV), sigdelset(&set, SIGBUS), sigdelset(&set, SIGILL), sigdelset(&set, SIGTRAP), sigdelset(&set, SIGFPE);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+}
+
+/* iOS parks default-QoS threads on efficiency cores readily; the guest's CPUs are what the user waits on. */
+void hv_vm_cpu_qos(void) {
+    hv_vm_prepare_cpu_thread();
+    /* HV_QOS=ui|init|default (testing): the class the guest's CPUs run at. */
+    const char *q = getenv("HV_QOS");
+#if TARGET_OS_IPHONE
+    qos_class_t c = QOS_CLASS_USER_INITIATED;
+#else
+    qos_class_t c = QOS_CLASS_DEFAULT;
+#endif
+    if (q && !strcmp(q, "ui")) c = QOS_CLASS_USER_INTERACTIVE;
+    else if (q && !strcmp(q, "init")) c = QOS_CLASS_USER_INITIATED;
+    else if (q && !strcmp(q, "default")) c = QOS_CLASS_DEFAULT;
+    if (c != QOS_CLASS_DEFAULT) pthread_set_qos_class_self_np(c, 0);
+    hv_qos_base = c; /* what the CPUs go back to from the efficiency cores (HvQos) */
+}
+
+/* CPUs 1 and up: run whenever PSCI CPU_ON starts them; the machine stops with CPU 0. */
+static void *secondary_thread(void *arg) {
+    HvCpu *c = arg;
+    hv_vm_cpu_qos();
+    int r = hv_run(c);
+    if (!c->halted)
+        fprintf(stderr, "hengevm: cpu %u stopped (%s) at pc %llx el%u\n", c->index, hv_vm_reason_name(r),
+                (unsigned long long)c->pc, c->el);
+    return NULL;
+}
+
+/* The network cable out for a moment and back in, as a Mac waking from sleep sees its network come back: macOS
+   renews its address and lets connections that died while it was saved go at once. */
+void hv_vm_link_flap(void) {
+    if (!machine_created || !board.net) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (!machine_created || !board.net || hv_vm_paused()) return;
+        hv_dev_lock(&m);
+        hv_virtio_net_set_link(board.net, 0);
+        hv_dev_unlock(&m);
+        fprintf(stderr, "hengevm: network link down (after a resume)\n");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            if (!machine_created || !board.net) return;
+            hv_dev_lock(&m);
+            hv_virtio_net_set_link(board.net, 1);
+            hv_dev_unlock(&m);
+            fprintf(stderr, "hengevm: network link up\n");
+        });
+    });
+}
+
+int hv_vm_disk_identity(char *out, size_t n) {
+    struct stat a, b;
+    if (disk.fd < 0 || aux.fd < 0 || fstat(disk.fd, &a) != 0 || fstat(aux.fd, &b) != 0) return -1;
+    snprintf(out, n, "disk %llu %lld %ld.%09ld aux %llu %lld %ld.%09ld", (unsigned long long)a.st_ino, (long long)a.st_size,
+             (long)a.st_mtimespec.tv_sec, (long)a.st_mtimespec.tv_nsec, (unsigned long long)b.st_ino, (long long)b.st_size,
+             (long)b.st_mtimespec.tv_sec, (long)b.st_mtimespec.tv_nsec);
+    return 0;
+}
+
+void hv_vm_flush_disks(void) {
+    hv_disk_flush(&disk);
+    hv_disk_flush(&aux);
+}
+
+int hv_vm_run_cpu0(void) {
+    return hv_run(&cpus[0]);
+}
+
+int hv_vm_paused(void);
+static void set_pause_state(int v) {
+    pthread_mutex_lock(&pause_mu);
+    pause_state = v;
+    pthread_cond_broadcast(&pause_cv);
+    pthread_mutex_unlock(&pause_mu);
+}
+
+/* Every CPU halted to be saved (a CPU stopping the machine itself at the same moment keeps its own reason). */
+static int all_saving(void) {
+    for (int i = 0; i < ncpus; i++)
+        if (atomic_load(&cpus[i].halted) != HV_HALT_SAVE) return 0;
+    return 1;
+}
+
+int hv_vm_finish_pause(void) {
+    stop_kicker();
+    for (int i = 1; i < ncpus; i++)
+        if (secondary_started[i]) pthread_join(secondary_threads[i], NULL);
+    if (kicker_started) pthread_join(kicker, NULL);
+    kicker_started = 0;
+    memset(secondary_started, 0, sizeof secondary_started);
+    if (!all_saving()) return -1;
+    paused_counter = hv_counter() - m.cntvoff;
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    paused_wall_ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+    hv_virtio_blk_stop(board.root_blk);
+    hv_virtio_blk_stop(board.aux_blk);
+    if (sound_on) hv_audio_detach(); /* the host's player stops; the stream's state stays in the device */
+    hv_pvg_lite_quiesce(board.pvg);
+    hv_dev_lock(&m);
+    int idle = hv_virtio_blk_idle(board.root_blk) && hv_virtio_blk_idle(board.aux_blk);
+    hv_dev_unlock(&m);
+    if (!idle) fprintf(stderr, "hengevm: pause: disk requests still in flight; it cannot be saved like this\n");
+    pause_clean = idle;
+    hv_vm_flush_disks();
+    set_pause_state(2);
+    return 0;
+}
+
+int hv_vm_pause_clean(void) { return hv_vm_paused() && pause_clean; }
+
+/* Where the guest's counter goes on from after a pause or a restore: as much later as the wall clock moved meanwhile, so
+   its clock is right at once (macOS then also checks it with the network) -- the counter on a host (an iPhone asleep)
+   stops for longer than the wall clock does. A jump of 10 minutes was seen to do no harm beyond what a Mac left alone
+   that long does (its display goes off for being idle: hv_vm_start nudges the pointer after it). HV_RESUME_CLOCK=
+   continuous: no time passes for the guest at all (its clock is then behind until macOS sets it, which can be hours). */
+uint64_t hv_vm_resume_counter(uint64_t counter, int64_t wall_ns) {
+    const char *how = getenv("HV_RESUME_CLOCK");
+    if (how && !strcmp(how, "continuous")) return counter;
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    int64_t gone = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec - wall_ns;
+    if (getenv("HV_RESUME_SKEW")) gone += (int64_t)atoll(getenv("HV_RESUME_SKEW")) * 1000000000; /* testing: as if away longer */
+    atomic_store(&nudge_after_start, 1);
+    return gone > 0 ? counter + (uint64_t)gone / 125 * 3 : counter; /* 24 MHz: 3 ticks every 125 ns */
+}
+uint64_t hv_vm_paused_counter(void) { return paused_counter; }
+int64_t hv_vm_paused_wall_ns(void) { return paused_wall_ns; }
+
+int hv_vm_pause(void) {
+    pthread_mutex_lock(&pause_mu);
+    if (pause_state == 2) {
+        pthread_mutex_unlock(&pause_mu);
+        return 0;
+    }
+    if (run_ended) {
+        pthread_mutex_unlock(&pause_mu);
+        return -1;
+    }
+    pause_state = 1;
+    pthread_mutex_unlock(&pause_mu);
+    atomic_store(&input_stopping, 1);
+    hv_machine_halt(&m, HV_HALT_SAVE);
+    pthread_mutex_lock(&pause_mu);
+    while (pause_state == 1) pthread_cond_wait(&pause_cv, &pause_mu);
+    int r = pause_state == 2 ? 0 : -1;
+    pthread_mutex_unlock(&pause_mu);
+    return r;
+}
+
+int hv_vm_paused(void) {
+    pthread_mutex_lock(&pause_mu);
+    int r = pause_state == 2;
+    pthread_mutex_unlock(&pause_mu);
+    return r;
+}
+
+int hv_vm_continue(void) {
+    pthread_mutex_lock(&pause_mu);
+    int paused = pause_state == 2;
+    pthread_mutex_unlock(&pause_mu);
+    if (!paused) return -1;
+    if (cpu0_ours && primary_started && !pthread_equal(primary_thread, pthread_self())) {
+        pthread_join(primary_thread, NULL);
+        primary_started = 0;
+    }
+    m.cntvoff = hv_counter() - hv_vm_resume_counter(paused_counter, paused_wall_ns);
+    for (int i = 0; i < ncpus; i++) {
+        cpus[i].cntvoff = m.cntvoff;
+        atomic_store(&cpus[i].halted, HV_HALT_NONE);
+    }
+    hv_virtio_blk_start(board.root_blk);
+    hv_virtio_blk_start(board.aux_blk);
+    if (sound_on) {
+        hv_audio_attach(board.snd);
+        hv_virtio_snd_resume(board.snd);
+    }
+    atomic_store(&input_stopping, 0);
+    set_pause_state(0);
+    return hv_vm_start(cpu0_ours, exit_cb);
+}
+
+static void *cpu0_thread(void *unused) {
+    (void)unused;
+    hv_vm_cpu_qos();
+    int r = hv_vm_run_cpu0();
+    if (atomic_load(&cpus[0].halted) == HV_HALT_SAVE && hv_vm_finish_pause() == 0) return NULL;
+    pthread_mutex_lock(&pause_mu);
+    run_ended = 1;
+    if (pause_state == 1) pause_state = 3, pthread_cond_broadcast(&pause_cv);
+    pthread_mutex_unlock(&pause_mu);
+    /* Finish CPU activity before flushing or telling the UI the Mac stopped.
+       CPU 0 can also leave for a fatal execution error. */
+    hv_machine_halt(&m, HV_HALT_HOST);
+    stop_kicker();
+    for (int i = 1; i < ncpus; i++)
+        if (secondary_started[i]) pthread_join(secondary_threads[i], NULL);
+    if (kicker_started) pthread_join(kicker, NULL);
+    kicker_started = 0;
+    memset(secondary_started, 0, sizeof secondary_started);
+    machine_running = 0; /* the display's refresh has nothing to keep time for now */
+    /* A DMA worker can still be writing after the guest CPUs have exited. */
+    hv_virtio_blk_stop(board.root_blk);
+    hv_virtio_blk_stop(board.aux_blk);
+    hv_audio_detach();
+    hv_vm_flush_disks();
+    if (exit_cb) exit_cb(r);
+    return NULL;
+}
+
+int hv_vm_start(int cpu0, void (*on_exit)(int reason)) {
+    exit_cb = on_exit;
+    cpu0_ours = cpu0;
+    if (atomic_exchange(&nudge_after_start, 0)) /* someone is back: macOS counts the time away as idle (display off) */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            hv_vm_mouse_move(1, 0);
+            hv_vm_mouse_move(-1, 0);
+        });
+    pthread_mutex_lock(&pause_mu);
+    run_ended = 0;
+    pthread_mutex_unlock(&pause_mu);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8u << 20);
+    m.cpu_became_active = wake_kicker;
+    atomic_store(&kicker_stopped, 0);
+    /* Publish all join handles before CPU 0 can reach its exit callback. */
+    for (int i = 1; i < ncpus; i++) {
+        secondary_started[i] = pthread_create(&secondary_threads[i], &attr, secondary_thread, &cpus[i]) == 0;
+        if (!secondary_started[i]) goto failed;
+    }
+    kicker_started = pthread_create(&kicker, NULL, kicker_thread, NULL) == 0;
+    if (!kicker_started) goto failed;
+    if (cpu0) {
+        primary_started = pthread_create(&primary_thread, &attr, cpu0_thread, NULL) == 0;
+        if (!primary_started) goto failed;
+    }
+    pthread_attr_destroy(&attr);
+    machine_running = 1; /* from here the display's refresh keeps the guest's frame clock */
+    return 0;
+failed:
+    pthread_attr_destroy(&attr);
+    hv_machine_halt(&m, HV_HALT_HOST);
+    stop_kicker();
+    for (int i = 1; i < ncpus; i++)
+        if (secondary_started[i]) pthread_join(secondary_threads[i], NULL);
+    memset(secondary_started, 0, sizeof secondary_started);
+    if (kicker_started) pthread_join(kicker, NULL);
+    kicker_started = 0;
+    return -1;
+}
+
+void hv_vm_stop(void) {
+    hv_machine_halt(&m, HV_HALT_HOST);
+}
+
+/* macOS's virtio mouse driver drops BTN_RIGHT, so the right button is a Control-click, with the right
+   Control. The USB keyboard is read every 10 ms and the click goes over virtio, so Control goes down
+   50 ms before the click and comes up 50 ms after it. The waits run on a serial queue that the pointer's
+   moves and buttons all go through, so they stay in order and the caller (often the main thread) never
+   waits. The guest's right Control and left button each have two owners, and stay down while either holds them. */
+#define HID_RIGHT_CONTROL 0xe4
+#define LINUX_KEY_RIGHTCTRL 97
+static os_unfair_lock rctrl_lock = OS_UNFAIR_LOCK_INIT;
+static int rctrl_user, rctrl_click;
+static int left_user, left_click, left_sent; /* only the pointer queue touches these */
+
+static dispatch_queue_t pointer_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("henge.pointer", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
+
+static void stop_pointer(void) {
+    atomic_store(&input_stopping, 1);
+    /* The bridge excludes new input. Finish a click already in progress and
+       discard queued input before releasing the keyboard and mouse. */
+    dispatch_sync(pointer_queue(), ^{
+        left_user = left_click = left_sent = 0;
+        os_unfair_lock_lock(&rctrl_lock);
+        rctrl_user = rctrl_click = 0;
+        os_unfair_lock_unlock(&rctrl_lock);
+    });
+}
+
+static void rctrl_hold(int *owner, int down) {
+    os_unfair_lock_lock(&rctrl_lock);
+    *owner = down;
+    hv_xhci_key(board.usb, HID_RIGHT_CONTROL, rctrl_user || rctrl_click);
+    os_unfair_lock_unlock(&rctrl_lock);
+}
+
+void hv_vm_key(uint16_t code, int down) {
+    hv_qos_input(&m);
+    if (code == LINUX_KEY_RIGHTCTRL) rctrl_hold(&rctrl_user, down);
+    else hv_xhci_key_linux(board.usb, code, down);
+}
+
+void hv_vm_key_hid(uint8_t usage, int down) {
+    hv_qos_input(&m);
+    if (usage == HID_RIGHT_CONTROL) rctrl_hold(&rctrl_user, down);
+    else hv_xhci_key(board.usb, usage, down);
+}
+
+static void move_now(void *ctx) {
+    if (atomic_load(&input_stopping)) return;
+    int64_t packed = (int64_t)(intptr_t)ctx;
+    int32_t dx = (int32_t)(packed >> 32), dy = (int32_t)packed;
+    /* Always both axes. macOS's virtio mouse keeps the last value of an axis a report leaves out,
+       so a report without X or Y moved the pointer by the previous amount again (the pointer kept drifting the
+       last way it went while a page scrolled). */
+    const HvInputEvent report[] = {
+        {HV_EV_REL, HV_REL_X, (uint32_t)dx}, {HV_EV_REL, HV_REL_Y, (uint32_t)dy}, {HV_EV_SYN, 0, 0}
+    };
+    hv_virtio_input_send_events(board.mouse, report, 3);
+}
+
+void hv_vm_mouse_move(int dx, int dy) {
+    hv_qos_pointer(&m);
+    int64_t packed = (int64_t)((uint64_t)(uint32_t)dx << 32 | (uint32_t)dy);
+    dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, move_now);
+}
+
+/* The Mac's power button: PL061 pin 3, which is what QEMU's vmapple wires, and pin 6, which is
+   the line Virtualization.framework's own device tree names as the key. Only a line the guest
+   enabled an interrupt for can raise one, so pressing both costs nothing. A press asks macOS to
+   shut down and lets it close its apps and flush its disks itself; cutting the machine's power at
+   once is what leaves the next start reporting an unexpected shutdown.
+
+   The press stays high until the guest reads the line (pl061.c), as Firecracker's power button
+   does. A fixed short pulse was gone before an emulated Mac had run its interrupt handler, so
+   macOS never saw a press at all. The release after 3 s is a fallback, and lets a second press
+   raise a new edge if the first one was missed. */
+int hv_vm_power_button(void) {
+    if (!machine_created || !board.gpio || !machine_running) return -1;
+    /* From here a debugger trap is a panic during an asked-for shutdown: the guest trap gives up in
+       repeats instead of dozens (exception.c), so the power-off the user asked for finishes. */
+    hv_machine_power_off_asked(&m);
+    hv_dev_lock(&m);
+    hv_pl061_set_input(board.gpio, 3, 1);
+    hv_pl061_set_input(board.gpio, 6, 1);
+    hv_dev_unlock(&m);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!machine_created || !board.gpio || !machine_running) return;
+        hv_dev_lock(&m);
+        hv_pl061_set_input(board.gpio, 3, 0);
+        hv_pl061_set_input(board.gpio, 6, 0);
+        hv_dev_unlock(&m);
+    });
+    /* The press only asks. At the desktop macOS answers a short power-button press with its own
+       "Are you sure you want to shut down your computer now?" dialog (LoginWindow's, Shut Down
+       the default button) and waits there for Return or a click. Henge has already asked the
+       user -- its own confirmation stands in for this one -- and its shutting-down card covers
+       the Mac's screen meanwhile, so nobody can answer the guest's dialog: left alone it waits
+       for ever, which reads as a shutdown that never happens. So the engine answers it with
+       Return itself. The dialog takes a moment to come up on an emulated Mac, and a Return sent
+       before it is up would land on the app behind it, so the answer repeats over the first
+       seconds; once the dialog is confirmed the guest is tearing down and a stray Return has
+       nothing left to act on. */
+    for (int i = 0; i < 3; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 + i * 3) * NSEC_PER_SEC),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (!machine_created || !machine_running) return;
+            hv_vm_key_hid(0x28, 1); /* Return: the dialog's default button */
+            hv_vm_key_hid(0x28, 0);
+        });
+    }
+    return 0;
+}
+
+/* Include both zero deltas on a stationary click or scroll, as for motion above. */
+static void mouse_action(uint16_t type, uint16_t code, int value) {
+    const HvInputEvent report[] = {
+        {HV_EV_REL, HV_REL_X, 0}, {HV_EV_REL, HV_REL_Y, 0}, {type, code, (uint32_t)value}, {HV_EV_SYN, 0, 0}
+    };
+    hv_virtio_input_send_events(board.mouse, report, 4);
+}
+
+static void left_update(void) {
+    int down = left_user || left_click;
+    if (down == left_sent) return;
+    left_sent = down;
+    mouse_action(HV_EV_KEY, HV_BTN_LEFT, down);
+}
+
+static void button_now(void *ctx) {
+    if (atomic_load(&input_stopping)) return;
+    intptr_t v = (intptr_t)ctx;
+    int button = (int)(v >> 1), down = (int)(v & 1);
+    if (button == 0) {
+        left_user = down;
+        left_update();
+    } else if (button == 1 && down != left_click) {
+        if (down) {
+            rctrl_hold(&rctrl_click, 1);
+            usleep(50000);
+        }
+        left_click = down;
+        left_update();
+        if (!down) {
+            usleep(50000);
+            rctrl_hold(&rctrl_click, 0);
+        }
+    } else if (button == 2) {
+        mouse_action(HV_EV_KEY, HV_BTN_MIDDLE, down);
+    }
+}
+
+void hv_vm_mouse_button(int button, int down) {
+    hv_qos_input(&m);
+    if (button < 0 || button > 2) return;
+    dispatch_async_f(pointer_queue(), (void *)(intptr_t)(button << 1 | !!down), button_now);
+}
+
+/* The guest takes a wheel event as 8 bits: -200 arrives as +56, the wrong way. So big moves go in pieces. */
+static void wheel(uint16_t axis, int amount) {
+    while (amount) {
+        int piece = amount > 100 ? 100 : amount < -100 ? -100 : amount;
+        mouse_action(HV_EV_REL, axis, piece);
+        amount -= piece;
+    }
+}
+
+/* The wheel goes through the pointer queue too, so its events stay in order with motion and buttons. */
+static void wheel_now(void *ctx) {
+    if (atomic_load(&input_stopping)) return;
+    int64_t packed = (int64_t)(intptr_t)ctx;
+    wheel((uint16_t)(packed & 0xffff), (int32_t)(packed >> 32));
+}
+static void wheel_async(uint16_t axis, int amount) {
+    hv_qos_input(&m);
+    int64_t packed = (int64_t)((uint64_t)(uint32_t)amount << 32 | axis);
+    dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, wheel_now);
+}
+void hv_vm_mouse_wheel(int dy) { wheel_async(HV_REL_WHEEL, dy); }
+void hv_vm_mouse_hwheel(int dx) { wheel_async(HV_REL_HWHEEL, dx); }
+
+void hv_vm_scroll_step(int dx, int dy) {
+    hv_qos_input(&m);
+    /* In touch screen mode the cursor is the absolute devices': the vertical notch rides the device
+       that put the cursor there, at that place, so scrolling a mouse scrolls in place instead of
+       teleporting the cursor (xhci.c). Only a horizontal notch -- no absolute face declares one --
+       keeps the virtio mouse below. */
+    if (!dx && hv_xhci_scroll_step(board.usb, dx, dy)) return;
+    /* The pointer queue orders wheel steps with clicks. A delayed click can hold
+       the queue for 50 ms; discard steps older than one wheel interval. */
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dispatch_async(pointer_queue(), ^{
+        if (!atomic_load(&input_stopping) && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - now < NSEC_PER_SEC / 24)
+            hv_virtio_input_scroll_step(board.mouse, dx, dy);
+    });
+}
+
+void hv_vm_set_pointer_mode(int mode) {
+    pointer_mode = mode == HV_POINTER_TOUCHSCREEN ? HV_POINTER_TOUCHSCREEN : HV_POINTER_TRACKPAD;
+    if (board.usb) hv_xhci_set_pointer_mode(board.usb, pointer_mode);
+    touch_native = 0; /* the controller's face was reset; the next poll asks again */
+}
+int hv_vm_pointer_mode(void) { return pointer_mode; }
+
+void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
+    hv_qos_input(&m);
+    int max_x = HV_TP_SENSOR_X, max_y = HV_TP_SENSOR_Y;
+    if (pointer_mode == HV_POINTER_TOUCHSCREEN) max_x = max_y = 32767;
+    if (x < 0) x = 0;
+    if (x > max_x) x = max_x;
+    if (y < 0) y = 0;
+    if (y > max_y) y = max_y;
+    hv_xhci_touch(board.usb, id, phase, x, y, ts_ms);
+}
+
+void hv_vm_touch_frame(uint32_t ts_ms) { hv_xhci_touch_frame(board.usb, ts_ms); }
+
+void hv_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms) {
+    hv_qos_input(&m);
+    hv_xhci_scroll_pair(board.usb, id, phase, left, right, y, ts_ms);
+}
+
+void hv_vm_touch_button(int down) {
+    hv_qos_input(&m);
+    hv_xhci_touch_button(board.usb, down);
+}
+
+void hv_vm_pointer_at(double x, double y) {
+    hv_qos_pointer(&m);
+    hv_xhci_pointer(board.usb, (int)(x * HV_PTR_MAX + 0.5), (int)(y * HV_PTR_MAX + 0.5));
+}
+
+void hv_vm_mouse_counts(uint64_t *queued, uint64_t *delivered, uint64_t *dropped, uint32_t *waiting, uint32_t *buffers) {
+    hv_virtio_input_counts(board.mouse, queued, delivered, dropped, waiting, buffers);
+}
+
+int hv_vm_pointer(int *x, int *y) {
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    const uint8_t *page = pvg ? hv_pvg_lite_display_page(pvg) : NULL;
+    if (!page) return -1;
+    uint32_t at = *(const volatile uint32_t *)(page + 0xe00);
+    if (at == 0xffffffff) return -1;
+    *x = (int)(at & 0xffff), *y = (int)(at >> 16);
+    return 0;
+}
+
+int hv_vm_snapshot(uint8_t *bgra, int width, int height) {
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    if (!pvg || width <= 0 || height <= 0) return -1;
+    return hv_pvg_lite_snapshot(pvg, bgra, (uint32_t)width, (uint32_t)height);
+}

@@ -44,6 +44,12 @@ public:
 
     size_t cached_block_count() const { return blocks_.size(); }
 
+    bool step_insn_public(uint32_t insn) { return step_insn(insn); }
+    void handle_svc_public(uint32_t imm) {
+        ++svc_count;
+        if (on_svc) on_svc(imm);
+    }
+
 private:
     const Arm64Block* lookup_or_compile(uint64_t pc);
     bool step_insn(uint32_t insn);

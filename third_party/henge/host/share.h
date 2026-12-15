@@ -1,0 +1,53 @@
+#ifndef HENGEVM_SHARE_H
+#define HENGEVM_SHARE_H
+
+#include <stddef.h>
+
+/* What the Mac and the device share: a folder and the clipboard (see share.c). The guest reaches this
+   at HV_SHARE_ADDR, port 80, which the network hands to the Unix socket. Returns 0, or -1 if the socket
+   can't be made. agent and audio_tool are optional paths to the bundled guest helper and audio script. */
+#define HV_SHARE_ADDR "10.0.2.4"
+int hv_share_start(const char *folder, const char *socket_path, const char *agent, const char *audio_tool);
+
+/* A clipboard travels as a list of items: each a type name ("text" UTF-8, "rtf", "png", "url"), a NUL, its length in
+   decimal, a NUL, then that many bytes. */
+#define HV_CLIP_ITEMS "application/x-henge-clipboard"
+int hv_clip_valid(const void *items, size_t n); /* well formed, with at least one item */
+int hv_clip_find(const void *items, size_t n, const char *type, const char **data, size_t *len);
+char *hv_clip_add(char *items, size_t *n, const char *type, const void *data, size_t len); /* realloc'd list */
+
+/* The device's clipboard, for the guest to pick up: items, or just text. */
+void hv_share_set_clipboard_items(const void *items, size_t n);
+void hv_share_set_clipboard(const char *text);
+/* What the guest last copied, once (malloc'd), or NULL if nothing is new: its items, or just its text. */
+void *hv_share_take_clipboard_items(size_t *n);
+char *hv_share_take_clipboard(void);
+/* Seconds since the helper in macOS was last heard from, or -1. */
+long hv_share_agent_seen(void);
+
+/* The device's status for the helper's menu: a JSON object, sent to it when it changes. */
+void hv_share_set_status(const char *json);
+/* What the helper asked for since the last call (bits), once: pause the Mac; show or hide Henge's controls on the
+   device; hide them by themselves whenever the helper runs, or not. */
+#define HV_SHARE_PAUSE 1u
+#define HV_SHARE_SHOW_CONTROLS 2u
+#define HV_SHARE_HIDE_CONTROLS 4u
+#define HV_SHARE_AUTOHIDE_ON 8u
+#define HV_SHARE_AUTOHIDE_OFF 16u
+unsigned hv_share_take_requests(void);
+
+/* The keyboard layout the guest helper reports (host/share.c): the Mac's current input
+   source id ("com.apple.keylayout.US", "com.apple.keylayout.German", …), reported at
+   startup and whenever the source changes. The host matches it to a layout (Automatic in
+   Settings › Keyboard), and translates what it types through that layout so the guest —
+   reading the HID codes through the same source — produces the character meant. */
+void hv_share_set_keyboard_layout(const char *source_id); /* stored; latest wins */
+char *hv_share_take_keyboard_layout(void); /* malloc'd, or NULL if none is new: the source id, once */
+
+/* Whether a text field in the Mac has the text, as Henge's input method in the guest reports it
+   (/.henge/focus): 1 while one has it, 0 when it lets go. The device opens its on-screen keyboard
+   on the first and hides it on the second. */
+void hv_share_set_keyboard_focus(int focused); /* stored; latest wins */
+int hv_share_take_keyboard_focus(void); /* 1, 0, or -1 if none is new: the report, once */
+
+#endif

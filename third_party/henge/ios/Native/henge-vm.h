@@ -1,0 +1,184 @@
+/* The engine (HengeVM, ../host/vm.h) as the Swift side sees it. */
+#ifndef HENGE_VM_H
+#define HENGE_VM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* Builds the machine from imported files, on the JIT region the app holds
+   (henge_ios_jit_prewarm), and starts it. 0, or -1 with a reason in err. */
+int henge_vm_boot(const char *rom, const char *disk, const char *aux, uint64_t ecid, uint64_t seed, uint64_t ram_mb,
+                  int cpus, char *err, size_t errlen);
+/* Installs macOS from an IPSW onto a new machine (blank disk and auxiliary
+   storage): boots the ROM in DFU mode and runs the restore over its USB port,
+   as Virtualization.framework's installer does. workdir is scratch space.
+   0, or -1 with a reason in err; progress below. */
+int henge_vm_install(const char *rom, const char *disk, const char *aux, uint64_t ecid, const char *ipsw,
+                     const char *workdir, uint64_t ram_mb, int cpus, char *err, size_t errlen);
+/* The restore's step (0 detect, 1 prepare, 2 system image, 3 verify, 4 firmware,
+   6 FUD, 7 personalized images; 100 done, 101 failed) and how far it is (0..1). */
+int henge_install_step(void);
+double henge_install_progress(void);
+/* Writes a blank auxiliary storage file (what VZMacAuxiliaryStorage makes). 0 or -1. */
+int henge_make_aux(const char *path);
+
+/* Instant resume (../host/snapshot.h). henge_vm_suspend stops a running Mac where it is and writes it to path; it
+   stays paused (state 4) until henge_vm_continue runs it on, or henge_vm_stop ends it. 0 if saved; -1 with a
+   reason if not (the Mac then still runs, unless it stopped by itself meanwhile). henge_vm_resume is henge_vm_boot
+   from a saved Mac: the same settings, and the disk exactly as it was saved, or it fails and nothing runs. ident is
+   what the file is valid for (the app's build, the Mac, its disk). henge_vm_saved_ok: 0 if path is a whole saved
+   Mac for ident, and its size and save time. */
+int henge_vm_suspend(const char *path, const char *ident, char *err, size_t errlen);
+/* The two halves of henge_vm_suspend. Pausing needs the GPU (what only it holds goes back into the Mac's memory), which
+   iOS refuses an app in the background: pause when Henge stops being active, save once it is in the background. */
+int henge_vm_pause(char *err, size_t errlen);
+int henge_vm_save(const char *path, const char *ident, char *err, size_t errlen);
+int henge_vm_continue(void);
+int henge_vm_resume(const char *rom, const char *disk, const char *aux, uint64_t ecid, uint64_t seed, uint64_t ram_mb,
+                    int cpus, const char *path, const char *ident, char *err, size_t errlen);
+int henge_vm_saved_ok(const char *path, const char *ident, uint64_t *bytes, int64_t *saved_at);
+/* Writes the persistent translation cache out now (host/vm.h hv_vm_trans_cache_save). The app calls it
+   on its way to the background: iOS can kill a backgrounded Henge, and a boot's translation is worth
+   keeping for the next one. Returns at once when the cache is off (no HV_TRANS_CACHE). */
+void henge_vm_trans_cache_save(void);
+
+/* 0 not started, 1 running, 2 stopped, 3 starting/stopping, 4 paused (saved, or being saved).
+   Normal guests are fully released before state 2; installer sessions retain
+   their restore stack and can_start stays false. */
+int henge_vm_state(void);
+/* A new generation starts with each successful boot, even in the same view. */
+uint64_t henge_vm_generation(void);
+int henge_vm_can_start(void);
+/* Human-readable terminal reason, once state is 2. */
+const char *henge_vm_exit_reason(void);
+/* Terminal outcome after state == 2. Generic HALT alone does not prove a
+   guest shutdown (it also covers reset, host stop and guest panic). */
+enum HengeVmOutcome {
+    HENGE_VM_OUTCOME_ERROR, HENGE_VM_OUTCOME_SHUTDOWN, HENGE_VM_OUTCOME_RESTART,
+    HENGE_VM_OUTCOME_HOST_STOP, HENGE_VM_OUTCOME_PANIC
+};
+int henge_vm_exit_outcome(void);
+void henge_vm_stop(void);
+/* Asks macOS to shut down with its virtual power button (PL061 pin 3): the guest closes its apps
+   and flushes its disks, so the next start is clean. 0 if the press was made, -1 if no Mac runs. */
+int henge_vm_power_button(void);
+/* Testing: sets a translation knob (core/machine.h) in the running machine; nonzero if it exists. */
+int henge_vm_knob(const char *name, int value);
+/* The memory balloon (only with HV_BALLOON set before boot): asks the guest to hand over target_mb (when >= 0)
+   and returns how many MB it has handed over, or -1 without a balloon. */
+long henge_vm_balloon(long target_mb);
+
+/* Progress, for the session screen. */
+uint64_t henge_vm_blocks(void);            /* blocks the CPUs entered */
+uint64_t henge_vm_net_frames(int sent);    /* Ethernet frames out (sent = 1) and in */
+void henge_vm_net_bytes(uint64_t *sent, uint64_t *received); /* byte counts for the running Mac */
+/* Sends the Mac left the checksum of to Henge, those of many TCP segments it passed on whole, and the receive
+   buffers the Mac got frames in (several consecutive TCP segments can share one). */
+void henge_vm_net_offload(uint64_t *checksummed, uint64_t *joined, uint64_t *receive_buffers);
+void henge_vm_efficiency(uint64_t *slow_ms, uint64_t *input_ms, uint64_t *load_ms, uint64_t *pointer_ms, uint64_t *switches);
+uint64_t henge_vm_dns(int which);          /* guest DNS queries answered through iOS's resolver (0), handed to libslirp (1), unanswered in time (2) */
+int henge_vm_cpus_on(void);                /* CPUs the guest has started */
+int henge_vm_guest_el0(void);              /* any CPU running user code right now */
+
+/* Input: Linux key codes, relative pointer, buttons 0 left 1 right 2 middle. */
+/* The shared folder and clipboard (host/share.c). henge_vm_share goes before henge_vm_boot; agent and audio_tool may be NULL.
+   henge_share_take_clipboard returns what the guest copied, once: a malloc'd string, or NULL. */
+void henge_vm_share(const char *folder, const char *socket_path, const char *agent, const char *audio_tool);
+void henge_share_set_clipboard(const char *text);
+char *henge_share_take_clipboard(void);
+long henge_share_agent_seen(void);
+/* The status a helper's menu shows (JSON), the clipboard as typed items (host/share.h), and what it asked for
+   (HV_SHARE_PAUSE = 1). */
+void henge_share_set_status(const char *json);
+unsigned henge_share_take_requests(void);
+/* The keyboard layout the guest helper reports (host/share.h): the Mac's current input
+   source id, matched by the host to a layout for Automatic (Settings › Keyboard). */
+char *henge_share_take_keyboard_layout(void);
+/* Whether a text field in the Mac has the text (host/share.h): 1, 0, or -1 if no new report. */
+int henge_share_take_keyboard_focus(void);
+void henge_share_set_clipboard_items(const void *items, size_t n);
+void *henge_share_take_clipboard_items(size_t *n);
+int henge_vm_cpu_class(void); /* 0 fast, 1 efficiency cores, 2 pointer class, -1 off */
+
+/* Bonjour / mDNS between the Mac and this device's local network (host/net_slirp.c): the guest's
+   packets go out through the handler, one from the network goes in through inject. */
+typedef void (*henge_mdns_tx_cb)(const uint8_t *payload, uint32_t len);
+void henge_vm_set_mdns_handler(henge_mdns_tx_cb cb);
+void henge_vm_inject_mdns_ipv4(const uint8_t *payload, uint32_t len, uint32_t src_ip_be, uint16_t src_port);
+
+/* The size macOS is told its screen is. Before henge_vm_boot. */
+void henge_vm_set_display(uint32_t width, uint32_t height);
+void henge_vm_display_size(uint32_t *width, uint32_t *height);
+/* Attach the virtual sound card on the next boot or resume. Enabled by default. */
+void henge_vm_set_sound_device(int enabled);
+/* What the guest's About This Mac says, for the next boot (NULL leaves the vmapple
+   identity): the chip's name, the product name, and — experimental — the model
+   identifier (hw.model). The chip goes through the config region; the other two
+   are fixed up in the guest's device tree while iBoot runs (host/dt_fixup.c). */
+void henge_vm_set_identity(const char *soc_name, const char *product_name, const char *model_id);
+/* The serial, model identifier and product name the guest reports, chosen in the Mac's settings,
+   for the next boot or resume (NULL each leaves the identity its machine identifier makes): the
+   serial in the config region, all three in the device tree host/dt_fixup.c rewrites. About This
+   Mac's title is the product name, so a chosen model has to bring it as well as the identifier.
+   macOS keeps the identity it was installed with, so these are chosen before the first start. */
+void henge_vm_set_machine_identity(const char *serial, const char *model, const char *product_name);
+/* The display identity switch for the next boot or resume (the Mac's own setting): on writes
+   /product's display keys (the tall menu bar / island flags) where the tree carries the slots;
+   off writes none of them. Resolution, the selected mode and the display page are untouched. */
+void henge_vm_set_display_identity(int enabled);
+/* The panel's physical size; 0, 0 for the default (a ~122 ppi, 1x screen). Before boot. */
+void henge_vm_set_display_mm(uint32_t width_mm, uint32_t height_mm);
+void henge_vm_key(uint16_t code, int down);
+void henge_vm_key_hid(uint8_t usage, int down); /* a hardware keyboard: iOS gives each key's HID usage */
+void henge_vm_mouse_move(int dx, int dy);
+void henge_vm_mouse_button(int button, int down);
+/* Wheel units: dy > 0 up, dx > 0 right. */
+void henge_vm_mouse_scroll(int dx, int dy);
+void henge_vm_scroll_step(int dx, int dy);
+/* The Magic Trackpad 2 the Mac sees on its USB bus: a finger on it. phase: 0 down, 1 move, 2 up;
+   finger a stable 1..15 per touch; x, y sensor units 0..8134, 0..5206. ts_ms is the touch
+   sample's own clock in ms, so the guest computes finger speed from real sample timing. */
+#ifndef HV_POINTER_TRACKPAD
+#define HV_POINTER_TRACKPAD 0
+#endif
+#ifndef HV_POINTER_TOUCHSCREEN
+#define HV_POINTER_TOUCHSCREEN 1
+#endif
+void henge_vm_set_pointer_mode(int mode);
+int henge_vm_pointer_mode(void);
+void henge_vm_touch(int finger, int phase, int x, int y, uint32_t ts_ms);
+void henge_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger that moved */
+void henge_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms);
+
+void henge_vm_touch_button(int down); /* the pad's full press (a click) */
+/* Put the Mac's pointer at x, y, each 0..1 across its screen: for an iPad pointer iPadOS won't lock. */
+void henge_vm_pointer_at(double x, double y);
+/* The Mac's relative mouse, for the log: events queued, delivered, dropped, still waiting, and event buffers the
+   guest has posted. All zero when no Mac runs. */
+void henge_vm_mouse_counts(uint64_t *queued, uint64_t *delivered, uint64_t *dropped, uint32_t *waiting, uint32_t *buffers);
+/* Where the guest has its pointer, in display pixels. 0, or -1 before it has one. */
+int henge_vm_pointer(int *x, int *y);
+/* A small picture of the display, BGRA, width * height * 4 bytes. 0, or -1 before anything shows. */
+int henge_vm_snapshot(uint8_t *bgra, int width, int height);
+
+/* The boot framebuffer (Apple logo and progress bar), 32-bit BGRA, or -1 if
+   the kernel has not got that far. A successful call returns an owned copy;
+   release it with henge_vm_free_display after use. */
+/// Where the Mac's GPU frames go: a CAMetalLayer. Keep it alive while the machine runs.
+void henge_vm_set_display_layer(void *layer);
+/// How many frames have gone to it.
+uint64_t henge_vm_gpu_frames(void);
+/// The guest's swaps and the display mode's refreshes so far (perf line: drawn, against shown).
+uint64_t henge_vm_display_swaps(void);
+uint64_t henge_vm_display_refreshes(void);
+int henge_vm_boot_display(const uint8_t **pixels, int *width, int *height, int *stride);
+void henge_vm_free_display(const uint8_t *pixels);
+
+/* The largest single mapping the address space takes right now, in MB (the
+   increased virtual addressing entitlement raises it). */
+uint64_t henge_largest_reservation_gb(void); /* measuring: the biggest PROT_NONE reservation, in GB */
+uint64_t henge_largest_mapping_mb(void);
+/* Bytes this process may still allocate before jetsam (os_proc_available_memory). */
+size_t henge_available_memory(void);
+
+#endif

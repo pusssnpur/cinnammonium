@@ -49,6 +49,34 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)attachMetalLayer:(CAMetalLayer *)layer;
 
+// Henge Full-System macOS VM (vmapple)
+- (BOOL)prewarmHengeJitWithSizeMB:(NSUInteger)sizeMB;
+- (BOOL)installMacOSFromIpsw:(NSString *)ipswPath
+                     romPath:(NSString *)romPath
+                     workDir:(NSString *)workDir
+                       ramMB:(NSUInteger)ramMB
+                        cpus:(NSInteger)cpus
+                    progress:(nullable void (^)(NSInteger step, double progress))progress
+                       error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)bootMacOSFromWorkDir:(NSString *)workDir
+                     romPath:(NSString *)romPath
+                       ramMB:(NSUInteger)ramMB
+                        cpus:(NSInteger)cpus
+                  metalLayer:(nullable CAMetalLayer *)layer
+                       error:(NSError * _Nullable * _Nullable)error;
+- (void)stopMacOS;
+- (NSInteger)macOSState;
+- (uint64_t)macOSBlocksExecuted;
+- (uint64_t)macOSGpuFrames;
+- (void)attachHengeMetalLayer:(CAMetalLayer *)layer;
+- (void)sendMacPointerAtX:(double)normX y:(double)normY;
+- (void)sendMacMouseMoveDX:(int)dx dy:(int)dy;
+- (void)sendMacMouseButton:(NSInteger)button down:(BOOL)down;
+- (void)sendMacKeyCode:(uint16_t)linuxKeyCode down:(BOOL)down;
+
+// Self-test: runs a minimal arm64 Mach-O through Usermode XNU + DBT and returns captured stdout
+- (NSString *)runGuestSelfTest;
+
 // Virtualized Apple Watch HID inputs
 - (void)sendTouchX:(float)normX y:(float)normY pressure:(float)pressure phase:(uint8_t)phase;
 - (void)sendDigitalCrownScroll:(float)deltaDetents;

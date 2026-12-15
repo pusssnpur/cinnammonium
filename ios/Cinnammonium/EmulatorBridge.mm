@@ -20,6 +20,8 @@
 extern "C" {
 #include "dmg/tl_dmg.h"
 #include "tl/loader/tl_loader.h"
+#include "henge-vm.h"
+#include "henge-ios-jit.h"
 }
 
 static std::mutex g_logMutex;
@@ -372,7 +374,222 @@ static void cinna_tl_log(const char *line) {
     if (_watchSession) _watchSession->hid().set_on_wrist(onWrist);
 }
 
+- (void)attachHengeMetalLayer:(CAMetalLayer *)layer {
+    if (layer) {
+        henge_vm_set_display_layer((__bridge void *)layer);
+    }
+}
+
+- (BOOL)prewarmHengeJitWithSizeMB:(NSUInteger)sizeMB {
+    henge_ios_jit_install_trap_handler();
+    size_t bytes = static_cast<size_t>(sizeMB) * 1024ULL * 1024ULL;
+    bool ok = henge_ios_jit_prewarm(bytes);
+    cinna_tl_log(ok ? "[henge] JIT prewarm succeeded" : "[henge] JIT prewarm failed (attach StikDebug)");
+    return ok ? YES : NO;
+}
+
+- (BOOL)installMacOSFromIpsw:(NSString *)ipswPath
+                     romPath:(NSString *)romPath
+                     workDir:(NSString *)workDir
+                       ramMB:(NSUInteger)ramMB
+                        cpus:(NSInteger)cpus
+                    progress:(nullable void (^)(NSInteger step, double progress))progress
+                       error:(NSError * _Nullable * _Nullable)error {
+    henge_ios_jit_install_trap_handler();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:workDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSString *diskPath = [workDir stringByAppendingPathComponent:@"disk.img"];
+    NSString *auxPath = [workDir stringByAppendingPathComponent:@"auxiliary.bin"];
+    if (![fm fileExistsAtPath:diskPath]) {
+        // Create 48 GB sparse disk image
+        int fd = open(diskPath.UTF8String, O_CREAT | O_RDWR, 0644);
+        if (fd < 0 || ftruncate(fd, 48LL * 1024 * 1024 * 1024) != 0) {
+            if (fd >= 0) close(fd);
+            if (error) {
+                *error = [NSError errorWithDomain:@"Cinnammonium" code:40
+                                         userInfo:@{NSLocalizedDescriptionKey: @"Failed to create sparse disk.img"}];
+            }
+            return NO;
+        }
+        close(fd);
+    }
+    if (![fm fileExistsAtPath:auxPath]) {
+        if (henge_make_aux(auxPath.UTF8String) != 0) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"Cinnammonium" code:41
+                                         userInfo:@{NSLocalizedDescriptionKey: @"Failed to create auxiliary.bin"}];
+            }
+            return NO;
+        }
+    }
+
+    uint64_t ecid = 0x0011223344556677ULL;
+    char errbuf[512] = {0};
+    __block BOOL done = NO;
+    if (progress) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            while (!done) {
+                NSInteger st = henge_install_step();
+                double pr = henge_install_progress();
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    progress(st, pr);
+                });
+                usleep(250000);
+            }
+        });
+    }
+
+    cinna_tl_log("[henge] Starting macOS restore (DFU + idevicerestore)...");
+    int rc = henge_vm_install(romPath.UTF8String, diskPath.UTF8String, auxPath.UTF8String,
+                              ecid, ipswPath.UTF8String, workDir.UTF8String,
+                              static_cast<uint64_t>(ramMB), static_cast<int>(cpus),
+                              errbuf, sizeof(errbuf));
+    done = YES;
+    if (rc != 0) {
+        NSString *msg = [NSString stringWithUTF8String:errbuf[0] ? errbuf : "macOS restore failed"];
+        cinna_tl_log(msg.UTF8String);
+        if (error) {
+            *error = [NSError errorWithDomain:@"Cinnammonium" code:42
+                                     userInfo:@{NSLocalizedDescriptionKey: msg}];
+        }
+        return NO;
+    }
+    cinna_tl_log("[henge] macOS restore finished successfully");
+    return YES;
+}
+
+- (BOOL)bootMacOSFromWorkDir:(NSString *)workDir
+                     romPath:(NSString *)romPath
+                       ramMB:(NSUInteger)ramMB
+                        cpus:(NSInteger)cpus
+                  metalLayer:(nullable CAMetalLayer *)layer
+                       error:(NSError * _Nullable * _Nullable)error {
+    henge_ios_jit_install_trap_handler();
+    if (layer) {
+        henge_vm_set_display_layer((__bridge void *)layer);
+    }
+    NSString *diskPath = [workDir stringByAppendingPathComponent:@"disk.img"];
+    NSString *auxPath = [workDir stringByAppendingPathComponent:@"auxiliary.bin"];
+    uint64_t ecid = 0x0011223344556677ULL;
+    uint64_t seed = 0xCAFEBABE12345678ULL;
+    char errbuf[512] = {0};
+    cinna_tl_log("[henge] Booting macOS VM...");
+    int rc = henge_vm_boot(romPath.UTF8String, diskPath.UTF8String, auxPath.UTF8String,
+                           ecid, seed, static_cast<uint64_t>(ramMB), static_cast<int>(cpus),
+                           errbuf, sizeof(errbuf));
+    if (rc != 0) {
+        NSString *msg = [NSString stringWithUTF8String:errbuf[0] ? errbuf : "macOS boot failed"];
+        cinna_tl_log(msg.UTF8String);
+        if (error) {
+            *error = [NSError errorWithDomain:@"Cinnammonium" code:43
+                                     userInfo:@{NSLocalizedDescriptionKey: msg}];
+        }
+        return NO;
+    }
+    cinna_tl_log("[henge] macOS VM running");
+    return YES;
+}
+
+- (void)stopMacOS {
+    henge_vm_stop();
+}
+
+- (NSInteger)macOSState {
+    return henge_vm_state();
+}
+
+- (uint64_t)macOSBlocksExecuted {
+    return henge_vm_blocks();
+}
+
+- (uint64_t)macOSGpuFrames {
+    return henge_vm_gpu_frames();
+}
+
+- (void)sendMacPointerAtX:(double)normX y:(double)normY {
+    henge_vm_pointer_at(normX, normY);
+}
+
+- (void)sendMacMouseMoveDX:(int)dx dy:(int)dy {
+    henge_vm_mouse_move(dx, dy);
+}
+
+- (void)sendMacMouseButton:(NSInteger)button down:(BOOL)down {
+    henge_vm_mouse_button(static_cast<int>(button), down ? 1 : 0);
+}
+
+- (void)sendMacKeyCode:(uint16_t)linuxKeyCode down:(BOOL)down {
+    henge_vm_key(linuxKeyCode, down ? 1 : 0);
+}
+
+- (NSString *)runGuestSelfTest {
+    auto prof = cinna::profile::by_id("ios-modern");
+    if (!prof) return @"Profile ios-modern not found";
+    cinna::kern::Kernel kern(*prof);
+    std::string captured;
+    kern.set_stdout_callback([&captured](const std::string &s) {
+        captured += s;
+    });
+
+    // Build a minimal valid arm64 Mach-O (MH_EXECUTE) that runs:
+    //   adr x1, msg; mov x0, #1; mov x2, #18; mov x16, #4 (SYS_write); svc #0x80
+    //   mov x0, #0; mov x16, #1 (SYS_exit); svc #0x80
+    std::vector<uint8_t> bin(0x4000, 0);
+    auto w32 = [&](size_t off, uint32_t v) { memcpy(&bin[off], &v, 4); };
+    auto w64 = [&](size_t off, uint64_t v) { memcpy(&bin[off], &v, 8); };
+    // mach_header_64
+    w32(0x00, 0xFEEDFACF); w32(0x04, 0x0100000C); w32(0x08, 0);
+    w32(0x0C, 2); // MH_EXECUTE
+    w32(0x10, 2); // ncmds
+    w32(0x14, 72 + 168); // sizeofcmds (SEGMENT_64 + UNIXTHREAD)
+    w32(0x18, 0); w32(0x1C, 0);
+    // LC_SEGMENT_64 __TEXT
+    size_t lc = 0x20;
+    w32(lc + 0x00, 0x19); w32(lc + 0x04, 72);
+    memcpy(&bin[lc + 0x08], "__TEXT", 6);
+    w64(lc + 0x18, 0x100000000ULL); w64(lc + 0x20, 0x4000);
+    w64(lc + 0x28, 0); w64(lc + 0x30, 0x4000);
+    w32(lc + 0x38, 5); w32(lc + 0x3C, 5); // R|X
+    // LC_UNIXTHREAD (arm64 state: flavor=6, count=68)
+    size_t ut = lc + 72;
+    w32(ut + 0x00, 0x5); w32(ut + 0x04, 16 + 68 * 4);
+    w32(ut + 0x08, 6); w32(ut + 0x0C, 68);
+    w64(ut + 0x10 + 32 * 8, 0x100001000ULL); // PC
+    // Code at 0x1000:
+    // 0x1000: adr x1, #0x20 (0x1020) -> 0x10000101
+    w32(0x1000, 0x10000101);
+    // 0x1004: mov x0, #1 -> 0xD2800020
+    w32(0x1004, 0xD2800020);
+    // 0x1008: mov x2, #18 -> 0xD2800242
+    w32(0x1008, 0xD2800242);
+    // 0x100C: mov x16, #4 -> 0xD2800090
+    w32(0x100C, 0xD2800090);
+    // 0x1010: svc #0x80 -> 0xD4001001
+    w32(0x1010, 0xD4001001);
+    // 0x1014: mov x0, #0 -> 0xD2800000
+    w32(0x1014, 0xD2800000);
+    // 0x1018: mov x16, #1 -> 0xD2800030
+    w32(0x1018, 0xD2800030);
+    // 0x101C: svc #0x80 -> 0xD4001001
+    w32(0x101C, 0xD4001001);
+    memcpy(&bin[0x1020], "HELLO_CINNAMONIUM\n", 18);
+
+    std::string err;
+    auto task = kern.spawn_bytes("/selftest", bin, {"/selftest"}, {}, &err);
+    if (!task) {
+        return [NSString stringWithFormat:@"spawn_bytes failed: %s", err.c_str()];
+    }
+    kern.run_task(*task);
+    NSString *out = [NSString stringWithFormat:@"exit=%d stdout=\"%@\"",
+                     task->exit_status,
+                     [NSString stringWithUTF8String:captured.c_str()] ?: @""];
+    cinna_tl_log(out.UTF8String);
+    return out;
+}
+
 - (void)stop {
+    henge_vm_stop();
     _watchSession.reset();
     _kernel.reset();
     _macVm.reset();

@@ -20,15 +20,27 @@ targets:
         CLANG_CXX_LANGUAGE_STANDARD: c++20
         CLANG_CXX_LIBRARY: libc++
         HEADER_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../third_party/henge/ios/compat/include"
+          - "$(PROJECT_DIR)/../third_party/henge/ios/Native"
+          - "$(PROJECT_DIR)/../third_party/henge/core"
+          - "$(PROJECT_DIR)/../third_party/henge/host"
+          - "$(PROJECT_DIR)/../third_party/henge/devices"
           - "$(PROJECT_DIR)/../src"
+        OTHER_SWIFT_FLAGS:
+          - "-Xcc"
+          - "-I$(PROJECT_DIR)/../third_party/henge/ios/compat/include"
         OTHER_LDFLAGS:
           - "-lcinnammonium_core"
+          - "-lhengevm"
+          - "-lhengerestore"
           - "-lc++"
           - "-lz"
           - "-lbz2"
           - "-lcompression"
+          - "-lresolv"
         LIBRARY_SEARCH_PATHS:
           - "$(PROJECT_DIR)/../build-ios"
+          - "$(PROJECT_DIR)/../third_party/henge/build/ios"
         SWIFT_OBJC_BRIDGING_HEADER: Cinnammonium/EmulatorBridge.h
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
@@ -37,6 +49,14 @@ targets:
       - sdk: Metal.framework
       - sdk: QuartzCore.framework
       - sdk: UIKit.framework
+      - sdk: IOSurface.framework
+      - sdk: AudioToolbox.framework
+      - sdk: AVFAudio.framework
+      - sdk: CoreFoundation.framework
+      - sdk: CoreText.framework
+      - sdk: ImageIO.framework
+      - sdk: CoreVideo.framework
+      - sdk: UniformTypeIdentifiers.framework
       - target: CinnammoniumJITHelper
         embed: true
     info:

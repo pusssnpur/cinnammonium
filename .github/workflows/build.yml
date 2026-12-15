@@ -55,6 +55,10 @@ jobs:
           cmake --build build-ios -j$(sysctl -n hw.ncpu)
           ls -lh build-ios/libcinnammonium_core.a
 
+      - name: Build Henge macOS Engine & Restore Libraries
+        run: |
+          ./scripts/build_henge_ios.sh
+
       - name: Generate Xcode Project
         working-directory: ios
         run: xcodegen generate

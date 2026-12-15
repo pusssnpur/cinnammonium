@@ -277,6 +277,61 @@ struct FirmwarePickerView: View {
         Task.detached(priority: .userInitiated) {
             defer { if stopScoped { ipswURL.stopAccessingSecurityScopedResource() } }
             do {
+                if family == .mac {
+                    await MainActor.run {
+                        self.prepareStage = "Fetching Apple AVPBooter ROM..."
+                        self.prepareProgress = 0.08
+                    }
+                    let romURL = try await BootROM.file()
+                    await MainActor.run {
+                        self.prepareStage = "Prewarming Henge JIT..."
+                        self.prepareProgress = 0.12
+                    }
+                    _ = bridge.prewarmHengeJit(withSizeMB: 256)
+
+                    let fm = FileManager.default
+                    let diskPath = workDir.appendingPathComponent("disk.img").path
+                    let auxPath = workDir.appendingPathComponent("auxiliary.bin").path
+                    if !fm.fileExists(atPath: diskPath) || !fm.fileExists(atPath: auxPath) {
+                        await MainActor.run {
+                            self.prepareStage = "Installing macOS from IPSW (DFU Restore)..."
+                            self.prepareProgress = 0.15
+                        }
+                        try bridge.installMacOS(
+                            fromIpsw: ipswURL.path,
+                            romPath: romURL.path,
+                            workDir: workDir.path,
+                            ramMB: 4096,
+                            cpus: 4,
+                            progress: { step, p in
+                                Task { @MainActor in
+                                    self.prepareStage = "macOS Restore Step \(step)..."
+                                    self.prepareProgress = Float(0.15 + 0.70 * p)
+                                }
+                            }
+                        )
+                    }
+
+                    await MainActor.run {
+                        self.prepareStage = "Booting macOS VM..."
+                        self.prepareProgress = 0.90
+                    }
+                    try bridge.bootMacOS(
+                        fromWorkDir: workDir.path,
+                        romPath: romURL.path,
+                        ramMB: 4096,
+                        cpus: 4,
+                        metalLayer: nil
+                    )
+                    await MainActor.run {
+                        self.prepareStage = "macOS Running"
+                        self.prepareProgress = 1.0
+                        self.isPreparing = false
+                        self.isRunning = true
+                    }
+                    return
+                }
+
                 try bridge.bootWatchIpsw(
                     ipswURL.path,
                     workDir: workDir.path,
@@ -462,6 +517,10 @@ struct SettingsView: View {
                             bridge.setVerboseLogging(val)
                         }
 
+                    Button("Run Usermode Guest Self-Test") {
+                        cacheMessage = bridge.runGuestSelfTest()
+                    }
+
                     Button("Clear Extracted Rootfs Cache", role: .destructive) {
                         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
                         let bootDir = docs.appendingPathComponent("boot")
@@ -565,13 +624,34 @@ struct LiveEmulatorDisplayView: View {
                     .onChange(of: isOnWrist) { _, newVal in bridge.setWristDetected(newVal) }
                     .padding(.horizontal)
             } else {
-                MetalDisplayView { layer in
-                    self.metalLayer = layer
-                    bridge.attach(layer)
-                }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                GeometryReader { geo in
+                    MetalDisplayView { layer in
+                        self.metalLayer = layer
+                        if family == .mac {
+                            bridge.attachHengeMetalLayer(layer)
+                        } else {
+                            bridge.attach(layer)
+                        }
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: 16))
-                    .padding(.horizontal)
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { v in
+                                if family == .mac, geo.size.width > 0, geo.size.height > 0 {
+                                    let nx = max(0.0, min(1.0, Double(v.location.x / geo.size.width)))
+                                    let ny = max(0.0, min(1.0, Double(v.location.y / geo.size.height)))
+                                    bridge.sendMacPointerAtX(nx, y: ny)
+                                    bridge.sendMacMouseButton(0, down: true)
+                                }
+                            }
+                            .onEnded { _ in
+                                if family == .mac {
+                                    bridge.sendMacMouseButton(0, down: false)
+                                }
+                            }
+                    )
+                }
+                .padding(.horizontal)
             }
 
             HStack {

@@ -82,20 +82,32 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build
 
-      - name: Package Unsigned IPA
+      - name: Package Ad-Hoc Signed IPA
         run: |
           APP_PATH=$(find ios/build/Build/Products/Release-iphoneos -maxdepth 1 -name "Cinnammonium.app" | head -n 1)
           test -n "${APP_PATH}"
           mkdir -p dist/Payload
           cp -R "${APP_PATH}" dist/Payload/
-          (cd dist && zip -qr Cinnammonium-ios-unsigned.ipa Payload)
-          ls -lh dist/Cinnammonium-ios-unsigned.ipa
+          STAGE_APP="dist/Payload/Cinnammonium.app"
+          if [ -d "${STAGE_APP}/PlugIns" ]; then
+            for ext in "${STAGE_APP}/PlugIns/"*.appex; do
+              [ -e "$ext" ] && codesign --force --sign - --timestamp=none "$ext"
+            done
+          fi
+          if [ -d "${STAGE_APP}/Frameworks" ]; then
+            for fw in "${STAGE_APP}/Frameworks/"*; do
+              [ -e "$fw" ] && codesign --force --sign - --timestamp=none "$fw"
+            done
+          fi
+          codesign --force --sign - --timestamp=none "${STAGE_APP}"
+          (cd dist && zip -qry Cinnammonium.ipa Payload)
+          ls -lh dist/Cinnammonium.ipa
 
-      - name: Upload Unsigned IPA Artifact
+      - name: Upload IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Cinnammonium-ios-unsigned-ipa
-          path: dist/Cinnammonium-ios-unsigned.ipa
+          name: Cinnammonium-ipa
+          path: dist/Cinnammonium.ipa
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -103,7 +115,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
-          gh release create "$TAG" dist/Cinnammonium-ios-unsigned.ipa \
-            --title "Cinnammonium $TAG (Unsigned IPA)" \
-            --notes "Unsigned arm64 iOS IPA built from $GITHUB_SHA. Sideload with SideStore / AltStore / TrollStore and attach StikDebug for JIT." \
-            || gh release upload "$TAG" dist/Cinnammonium-ios-unsigned.ipa --clobber
+          gh release create "$TAG" dist/Cinnammonium.ipa \
+            --title "Cinnammonium $TAG" \
+            --notes "Ad-hoc signed arm64 iOS IPA built from $GITHUB_SHA. Sideload with SideStore / AltStore / TrollStore and attach StikDebug for JIT." \
+            || gh release upload "$TAG" dist/Cinnammonium.ipa --clobber

@@ -15,6 +15,7 @@ targets:
       base:
         PRODUCT_NAME: Cinnammonium
         PRODUCT_BUNDLE_IDENTIFIER: dev.cinnammonium.app
+        TARGETED_DEVICE_FAMILY: "1,2"
         ALWAYS_SEARCH_USER_PATHS: "NO"
         SWIFT_VERSION: "5.9"
         CLANG_CXX_LANGUAGE_STANDARD: c++20

@@ -11,7 +11,10 @@
 #include "watch/watch_session.h"
 #include "loader/watchos_patcher.h"
 
+#include <deque>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 extern "C" {
@@ -19,7 +22,16 @@ extern "C" {
 #include "tl/loader/tl_loader.h"
 }
 
-#include <memory>
+static std::mutex g_logMutex;
+static std::deque<std::string> g_runtimeLogs;
+
+static void cinna_tl_log(const char *line) {
+    if (!line) return;
+    CINNA_LOGI("tl_loader", "%s", line);
+    std::lock_guard<std::mutex> lk(g_logMutex);
+    if (g_runtimeLogs.size() >= 120) g_runtimeLogs.pop_front();
+    g_runtimeLogs.emplace_back(line);
+}
 
 @implementation CinnaProfileInfo
 @end
@@ -83,6 +95,17 @@ extern "C" {
 
 - (void)setVerboseLogging:(BOOL)enabled {
     cinna::log::set_level(enabled ? cinna::log::Level::Debug : cinna::log::Level::Info);
+}
+
+- (NSString *)recentRuntimeLogs {
+    std::lock_guard<std::mutex> lk(g_logMutex);
+    if (g_runtimeLogs.empty()) return @"No runtime logs yet.";
+    std::string joined;
+    for (const auto &s : g_runtimeLogs) {
+        joined += s;
+        if (!s.empty() && s.back() != '\n') joined += '\n';
+    }
+    return [NSString stringWithUTF8String:joined.c_str()] ?: @"";
 }
 
 - (void)wireWatchTapticAndMetal:(nullable CAMetalLayer *)layer {
@@ -260,6 +283,7 @@ extern "C" {
     static TlHost host{};
     tl_host_init_region(&host, _prewarmedJit.rx_base, _prewarmedJit.rw_base, _prewarmedJit.size);
     host.map_install_name = tl_ios_map_install_name;
+    host.log = cinna_tl_log;
     host.soft_missing = 1;
     host.ios_kernel_rules = 1;
     host.processes_as_threads = 1;

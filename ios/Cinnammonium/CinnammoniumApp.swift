@@ -289,9 +289,12 @@ struct FirmwarePickerView: View {
                     }
                 )
 
-                // If an Apple Encrypted Archive (.dmg.aea) was extracted, decrypt it and unpack APFS/HFS+
+                // Decrypt .dmg.aea if present, otherwise use unencrypted .dmg directly
                 let fm = FileManager.default
-                if let aeaFile = (try? fm.contentsOfDirectory(at: workDir, includingPropertiesForKeys: nil))?.first(where: { $0.pathExtension == "aea" }) {
+                let workItems = (try? fm.contentsOfDirectory(at: workDir, includingPropertiesForKeys: nil)) ?? []
+                var dmgToMount: URL? = workItems.first(where: { $0.pathExtension == "dmg" })
+
+                if let aeaFile = workItems.first(where: { $0.pathExtension == "aea" }) {
                     let decDmg = workDir.appendingPathComponent("rootfs_decrypted.dmg")
                     if !fm.fileExists(atPath: decDmg.path) {
                         try await AEADecryptor.decrypt(
@@ -306,22 +309,42 @@ struct FirmwarePickerView: View {
                             }
                         )
                     }
-                    let rootfsDir = workDir.appendingPathComponent("rootfs").path
-                    try bridge.extractDmg(atPath: decDmg.path, toRootfs: rootfsDir)
+                    dmgToMount = decDmg
+                }
 
-                    // Launch ordered iDroid daemon sequence in-process via Henge tl_load + StikJIT
-                    let daemons = [
-                        "\(rootfsDir)/usr/sbin/notifyd",
-                        "\(rootfsDir)/usr/sbin/cfprefsd",
-                        "\(rootfsDir)/usr/libexec/backboardd",
-                        "\(rootfsDir)/System/Library/CoreServices/Carousel.app/Carousel",
-                        "\(rootfsDir)/System/Library/CoreServices/SpringBoard.app/SpringBoard",
-                        "\(rootfsDir)/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
-                    ]
-                    if bridge.isJitAllocated() {
-                        for bin in daemons where fm.fileExists(atPath: bin) {
-                            try? bridge.launch(inProcessMachO: bin)
+                let rootfsDir = workDir.appendingPathComponent("rootfs").path
+                if let dmg = dmgToMount {
+                    await MainActor.run {
+                        self.prepareStage = "Extracting APFS/HFS+ rootfs..."
+                        self.prepareProgress = 0.85
+                    }
+                    try bridge.extractDmg(atPath: dmg.path, toRootfs: rootfsDir)
+                }
+
+                // Launch ordered iDroid daemon sequence in-process via Henge tl_load + StikJIT
+                let daemons = [
+                    "\(rootfsDir)/usr/sbin/notifyd",
+                    "\(rootfsDir)/usr/sbin/cfprefsd",
+                    "\(rootfsDir)/usr/libexec/backboardd",
+                    "\(rootfsDir)/System/Library/CoreServices/Carousel.app/Carousel",
+                    "\(rootfsDir)/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+                    "\(rootfsDir)/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
+                ]
+                var launchedAny = false
+                for bin in daemons where fm.fileExists(atPath: bin) {
+                    launchedAny = true
+                    do {
+                        try bridge.launch(inProcessMachO: bin)
+                    } catch {
+                        await MainActor.run {
+                            self.errorMessage = "JIT/Loader: \(error.localizedDescription)"
                         }
+                        break
+                    }
+                }
+                if !launchedAny {
+                    await MainActor.run {
+                        self.errorMessage = "No guest Mach-O binaries found in \(rootfsDir) (check AEA key or DMG)."
                     }
                 }
 
@@ -489,9 +512,11 @@ struct LiveEmulatorDisplayView: View {
 
     @State private var isOnWrist = true
     @State private var metalLayer: CAMetalLayer?
+    @State private var showConsole = false
+    @State private var consoleText = ""
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 12) {
             if family == .watch {
                 ZStack {
                     RoundedRectangle(cornerRadius: 46, style: .continuous)
@@ -546,12 +571,34 @@ struct LiveEmulatorDisplayView: View {
                 }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipShape(RoundedRectangle(cornerRadius: 16))
-                    .padding()
+                    .padding(.horizontal)
             }
 
-            Text("\(model.name) (\(family.osName)) — \(bridge.jitStatusSummary())")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+            HStack {
+                Text("\(model.name) (\(family.osName)) — \(bridge.jitStatusSummary())")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(showConsole ? "Hide Logs" : "Logs") {
+                    consoleText = bridge.recentRuntimeLogs()
+                    showConsole.toggle()
+                }
+                .font(.caption2)
+            }
+            .padding(.horizontal)
+
+            if showConsole {
+                ScrollView {
+                    Text(consoleText)
+                        .font(.system(.caption2, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                }
+                .frame(height: 140)
+                .background(Color(white: 0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal)
+            }
         }
         .navigationTitle(model.name)
         .navigationBarTitleDisplayMode(.inline)

@@ -25,9 +25,9 @@ constexpr uint32_t kZipLocalSig  = 0x04034B50u;
 struct ZipEntry {
     std::string name;
     uint16_t method = 0; // 0 = STORE, 8 = DEFLATE
-    uint32_t comp_size = 0;
-    uint32_t uncomp_size = 0;
-    uint32_t local_header_off = 0;
+    uint64_t comp_size = 0;
+    uint64_t uncomp_size = 0;
+    uint64_t local_header_off = 0;
 };
 
 template <typename T>
@@ -37,7 +37,7 @@ bool read_le(const uint8_t* p, size_t n, size_t off, T& out) {
     return true;
 }
 
-// Stream-parse only the tail (<= 64 KB) + Central Directory of a multi-GB IPSW ZIP.
+// Stream-parse only the tail (<= 64 KB) + Central Directory of a multi-GB IPSW ZIP (including ZIP64).
 // Never loads the full IPSW into RAM so iOS Jetsam won't kill the app.
 bool read_zip_entries(const std::string& path, std::vector<ZipEntry>& entries, std::string* err) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -72,24 +72,50 @@ bool read_zip_entries(const std::string& path, std::vector<ZipEntry>& entries, s
         return false;
     }
 
-    uint16_t total_entries = 0;
-    uint32_t cd_size = 0;
-    uint32_t cd_off = 0;
-    read_le(tail.data(), tail_len, eocd_pos + 10, total_entries);
-    read_le(tail.data(), tail_len, eocd_pos + 12, cd_size);
-    read_le(tail.data(), tail_len, eocd_pos + 16, cd_off);
+    uint16_t total_entries16 = 0;
+    uint32_t cd_size32 = 0;
+    uint32_t cd_off32 = 0;
+    read_le(tail.data(), tail_len, eocd_pos + 10, total_entries16);
+    read_le(tail.data(), tail_len, eocd_pos + 12, cd_size32);
+    read_le(tail.data(), tail_len, eocd_pos + 16, cd_off32);
 
-    if (static_cast<uint64_t>(cd_off) + cd_size > file_size) {
+    uint64_t total_entries = total_entries16;
+    uint64_t cd_size = cd_size32;
+    uint64_t cd_off = cd_off32;
+
+    // Check ZIP64 EOCD Locator (20 bytes before EOCD: signature 0x07064b50)
+    if (eocd_pos >= 20) {
+        uint32_t loc_sig = 0;
+        read_le(tail.data(), tail_len, eocd_pos - 20, loc_sig);
+        if (loc_sig == 0x07064B50u) {
+            uint64_t z64_eocd_off = 0;
+            read_le(tail.data(), tail_len, eocd_pos - 12, z64_eocd_off);
+            if (z64_eocd_off + 56 <= file_size) {
+                uint8_t z64[56]{};
+                f.seekg(static_cast<std::streamoff>(z64_eocd_off));
+                f.read(reinterpret_cast<char*>(z64), 56);
+                uint32_t z64_sig = 0;
+                read_le(z64, 56, 0, z64_sig);
+                if (z64_sig == 0x06064B50u) {
+                    read_le(z64, 56, 32, total_entries);
+                    read_le(z64, 56, 40, cd_size);
+                    read_le(z64, 56, 48, cd_off);
+                }
+            }
+        }
+    }
+
+    if (cd_off + cd_size > file_size) {
         if (err) *err = "Invalid ZIP Central Directory bounds";
         return false;
     }
 
-    std::vector<uint8_t> cd(cd_size);
+    std::vector<uint8_t> cd(static_cast<size_t>(cd_size));
     f.seekg(static_cast<std::streamoff>(cd_off));
     f.read(reinterpret_cast<char*>(cd.data()), static_cast<std::streamsize>(cd_size));
 
     entries.clear();
-    entries.reserve(total_entries);
+    entries.reserve(static_cast<size_t>(std::min<uint64_t>(total_entries, 8192)));
     size_t pos = 0;
     while (pos + 46 <= cd.size()) {
         uint32_t sig = 0;
@@ -97,17 +123,48 @@ bool read_zip_entries(const std::string& path, std::vector<ZipEntry>& entries, s
         if (sig != kZipCdSig) break;
 
         ZipEntry e;
+        uint32_t comp32 = 0, uncomp32 = 0, off32 = 0;
         uint16_t name_len = 0, extra_len = 0, comment_len = 0;
         read_le(cd.data(), cd.size(), pos + 10, e.method);
-        read_le(cd.data(), cd.size(), pos + 20, e.comp_size);
-        read_le(cd.data(), cd.size(), pos + 24, e.uncomp_size);
+        read_le(cd.data(), cd.size(), pos + 20, comp32);
+        read_le(cd.data(), cd.size(), pos + 24, uncomp32);
         read_le(cd.data(), cd.size(), pos + 28, name_len);
         read_le(cd.data(), cd.size(), pos + 30, extra_len);
         read_le(cd.data(), cd.size(), pos + 32, comment_len);
-        read_le(cd.data(), cd.size(), pos + 42, e.local_header_off);
+        read_le(cd.data(), cd.size(), pos + 42, off32);
 
-        if (pos + 46 + name_len > cd.size()) break;
+        e.comp_size = comp32;
+        e.uncomp_size = uncomp32;
+        e.local_header_off = off32;
+
+        if (pos + 46 + name_len + extra_len > cd.size()) break;
         e.name.assign(reinterpret_cast<const char*>(cd.data() + pos + 46), name_len);
+
+        // Parse ZIP64 extra field (tag 0x0001) if any 32-bit field is 0xFFFFFFFF
+        size_t ep = pos + 46 + name_len;
+        size_t ep_end = ep + extra_len;
+        while (ep + 4 <= ep_end) {
+            uint16_t tag = 0, sz = 0;
+            read_le(cd.data(), cd.size(), ep, tag);
+            read_le(cd.data(), cd.size(), ep + 2, sz);
+            if (tag == 0x0001 && ep + 4 + sz <= ep_end) {
+                size_t zp = ep + 4;
+                if (uncomp32 == 0xFFFFFFFFu && zp + 8 <= ep + 4 + sz) {
+                    read_le(cd.data(), cd.size(), zp, e.uncomp_size);
+                    zp += 8;
+                }
+                if (comp32 == 0xFFFFFFFFu && zp + 8 <= ep + 4 + sz) {
+                    read_le(cd.data(), cd.size(), zp, e.comp_size);
+                    zp += 8;
+                }
+                if (off32 == 0xFFFFFFFFu && zp + 8 <= ep + 4 + sz) {
+                    read_le(cd.data(), cd.size(), zp, e.local_header_off);
+                }
+                break;
+            }
+            ep += 4 + sz;
+        }
+
         entries.push_back(std::move(e));
         pos += 46 + name_len + extra_len + comment_len;
     }
@@ -115,7 +172,7 @@ bool read_zip_entries(const std::string& path, std::vector<ZipEntry>& entries, s
 }
 
 bool read_stored_entry(const std::string& zip_path, const ZipEntry& e, std::vector<uint8_t>& out) {
-    if (e.method != 0) return false; // STORE only in zero-dep path (DEFLATE delegates to zlib/libarchive)
+    if (e.method != 0 || e.uncomp_size > 64ULL * 1024 * 1024) return false;
     std::ifstream f(zip_path, std::ios::binary);
     if (!f.is_open()) return false;
 
@@ -131,9 +188,46 @@ bool read_stored_entry(const std::string& zip_path, const ZipEntry& e, std::vect
     read_le(lhdr, 30, 28, extra_len);
 
     f.seekg(static_cast<std::streamoff>(e.local_header_off + 30 + name_len + extra_len));
-    out.resize(e.uncomp_size);
+    out.resize(static_cast<size_t>(e.uncomp_size));
     f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(e.uncomp_size));
     return f.good() || f.gcount() == static_cast<std::streamsize>(e.uncomp_size);
+}
+
+// Streams a multi-GB STORE entry straight to disk in 1 MB chunks (zero RAM spike / Jetsam-safe).
+bool stream_stored_entry_to_file(const std::string& zip_path,
+                                 const ZipEntry& e,
+                                 const std::string& out_path) {
+    if (e.method != 0) return false;
+    std::ifstream f(zip_path, std::ios::binary);
+    if (!f.is_open()) return false;
+
+    uint8_t lhdr[30]{};
+    f.seekg(static_cast<std::streamoff>(e.local_header_off));
+    f.read(reinterpret_cast<char*>(lhdr), 30);
+    uint32_t sig = 0;
+    read_le(lhdr, 30, 0, sig);
+    if (sig != kZipLocalSig) return false;
+
+    uint16_t name_len = 0, extra_len = 0;
+    read_le(lhdr, 30, 26, name_len);
+    read_le(lhdr, 30, 28, extra_len);
+
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return false;
+
+    f.seekg(static_cast<std::streamoff>(e.local_header_off + 30 + name_len + extra_len));
+    constexpr size_t kBufSize = 1024 * 1024;
+    std::vector<char> buf(kBufSize);
+    uint64_t remaining = e.uncomp_size;
+    while (remaining > 0) {
+        size_t chunk = static_cast<size_t>(std::min<uint64_t>(remaining, kBufSize));
+        f.read(buf.data(), static_cast<std::streamsize>(chunk));
+        auto got = static_cast<size_t>(f.gcount());
+        if (got == 0) break;
+        out.write(buf.data(), static_cast<std::streamsize>(got));
+        remaining -= got;
+    }
+    return remaining == 0 && out.good();
 }
 
 // Lightweight XML plist string-value extractor for BuildManifest.plist / SystemVersion.plist
@@ -230,11 +324,8 @@ bool IpswExtractor::prepare_rootfs(const ExtractOptions& opts, BootLayout& out, 
         if (opts.on_progress) opts.on_progress("Streaming IPSW payload", 0.45f);
         for (const auto& e : entries) {
             if (e.name == manifest.rootfs_dmg_entry && e.method == 0 && e.uncomp_size > 0) {
-                std::vector<uint8_t> dmg;
-                if (read_stored_entry(opts.ipsw_path, e, dmg)) {
-                    fs::path dmg_out = fs::path(opts.output_dir) / fs::path(e.name).filename();
-                    std::ofstream df(dmg_out, std::ios::binary);
-                    df.write(reinterpret_cast<const char*>(dmg.data()), static_cast<std::streamsize>(dmg.size()));
+                fs::path dmg_out = fs::path(opts.output_dir) / fs::path(e.name).filename();
+                if (stream_stored_entry_to_file(opts.ipsw_path, e, dmg_out.string())) {
                     extracted_dmg_path = dmg_out.string();
                 }
             }

@@ -22,6 +22,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSString *)jitStatusSummary;
 - (BOOL)isJitAllocated;
 - (void)setVerboseLogging:(BOOL)enabled;
+- (NSString *)recentRuntimeLogs;
 
 // Boot a real watchOS/iOS/iPadOS/macOS .ipsw directly on iOS.
 - (BOOL)bootWatchIpsw:(NSString *)ipswPath

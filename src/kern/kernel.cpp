@@ -152,6 +152,24 @@ std::shared_ptr<Task> Kernel::spawn_file(const std::string& guest_path,
         return nullptr;
     }
     task->arch = img.arch;
+    uint64_t entry_pc = img.entry_pc;
+
+    if (!img.dylinker.empty()) {
+        std::string dyld_host = vfs_.resolve_path(img.dylinker, false);
+        loader::LoadedImage dyld_img;
+        std::string dyld_err;
+        if (loader::load_macho_file(*task->mmu, dyld_host, profile_.arch, 0x104000000ULL, dyld_img, &dyld_err)) {
+            entry_pc = dyld_img.entry_pc;
+            CINNA_LOGI("kernel", "Loaded dylinker %s at 0x%llx (entry=0x%llx)",
+                       img.dylinker.c_str(),
+                       static_cast<unsigned long long>(dyld_img.load_base),
+                       static_cast<unsigned long long>(entry_pc));
+        } else {
+            CINNA_LOGW("kernel", "Dylinker %s unavailable (%s); entering image directly",
+                       img.dylinker.c_str(), dyld_err.c_str());
+        }
+    }
+
     task->task_port = ipc_.create_port("task:" + guest_path);
     task->task_port_name = task->ports.insert_send(task->task_port);
     task->host_port_name = task->ports.insert_send(host_port_);
@@ -182,10 +200,10 @@ std::shared_ptr<Task> Kernel::spawn_file(const std::string& guest_path,
     th->cpu = create_cpu(*task->mmu, task->arch);
     if (is_64bit_isa(task->arch)) {
         th->cpu->set_reg(31, initial_sp);
-        th->cpu->set_reg(32, img.entry_pc);
+        th->cpu->set_reg(32, entry_pc);
     } else {
         th->cpu->set_reg(13, initial_sp);
-        th->cpu->set_reg(15, img.entry_pc);
+        th->cpu->set_reg(15, entry_pc);
     }
     wire_cpu_callbacks(*task, *th);
     task->threads.push_back(std::move(th));

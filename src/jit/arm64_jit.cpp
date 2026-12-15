@@ -550,10 +550,206 @@ bool Arm64Jit::step_insn(uint32_t insn) {
         return true;
     }
 
-    // LDR / STR (unsigned immediate, 32-bit & 64-bit)
+    // SBFM / BFM / UBFM (LSL, LSR, ASR, UXTB, UXTH, SXTB, SXTH, SXTW, BFI, UBFX, SBFX)
+    if ((insn & 0x1F800000) == 0x13000000) {
+        bool is64 = (insn >> 31) & 1;
+        uint32_t opc = (insn >> 29) & 3;
+        uint32_t immr = (insn >> 16) & 0x3F;
+        uint32_t imms = (insn >> 10) & 0x3F;
+        uint32_t rn = (insn >> 5) & 0x1F;
+        uint32_t rd = insn & 0x1F;
+        uint32_t datasize = is64 ? 64 : 32;
+        uint64_t src = read_gpr(rn);
+        if (!is64) src = static_cast<uint32_t>(src);
+        uint64_t res = 0;
+        if (opc == 2) { // UBFM
+            if (imms >= immr) {
+                uint32_t width = imms - immr + 1;
+                uint64_t mask = (width == 64) ? ~0ULL : ((1ULL << width) - 1);
+                res = (src >> immr) & mask;
+            } else {
+                uint32_t lshift = datasize - immr;
+                uint32_t width = imms + 1;
+                uint64_t mask = (width == 64) ? ~0ULL : ((1ULL << width) - 1);
+                res = (src & mask) << lshift;
+            }
+        } else if (opc == 0) { // SBFM
+            if (imms >= immr) {
+                uint32_t width = imms - immr + 1;
+                res = static_cast<uint64_t>(sign_extend(src >> immr, width));
+            } else {
+                uint32_t lshift = datasize - immr;
+                uint32_t width = imms + 1;
+                res = static_cast<uint64_t>(sign_extend(src, width)) << lshift;
+            }
+        } else if (opc == 1) { // BFM
+            uint64_t dst = read_gpr(rd);
+            if (!is64) dst = static_cast<uint32_t>(dst);
+            if (imms >= immr) {
+                uint32_t width = imms - immr + 1;
+                uint64_t mask = (width == 64) ? ~0ULL : ((1ULL << width) - 1);
+                res = (dst & ~mask) | ((src >> immr) & mask);
+            } else {
+                uint32_t lshift = datasize - immr;
+                uint32_t width = imms + 1;
+                uint64_t mask = ((width == 64) ? ~0ULL : ((1ULL << width) - 1)) << lshift;
+                res = (dst & ~mask) | ((src << lshift) & mask);
+            }
+        }
+        if (!is64) res = static_cast<uint32_t>(res);
+        write_gpr(rd, res);
+        ctx_.pc = next_pc;
+        return true;
+    }
+
+    // AND / ORR / EOR / ANDS (immediate)
+    if ((insn & 0x1F800000) == 0x12000000) {
+        bool is64 = (insn >> 31) & 1;
+        uint32_t opc = (insn >> 29) & 3;
+        uint32_t n_bit = (insn >> 22) & 1;
+        uint32_t immr = (insn >> 16) & 0x3F;
+        uint32_t imms = (insn >> 10) & 0x3F;
+        uint32_t rn = (insn >> 5) & 0x1F;
+        uint32_t rd = insn & 0x1F;
+        // DecodeBitMasks
+        uint32_t combined = (n_bit << 6) | (~imms & 0x3F);
+        int len = 0;
+        for (int b = 6; b >= 1; --b) {
+            if ((combined >> b) & 1) { len = b; break; }
+        }
+        uint32_t esize = 1u << len;
+        uint32_t levels = esize - 1;
+        uint32_t s = imms & levels;
+        uint32_t r = immr & levels;
+        uint64_t welem = (s + 1 >= 64) ? ~0ULL : ((1ULL << (s + 1)) - 1);
+        uint64_t ror_elem = (r == 0) ? welem : ((welem >> r) | (welem << (esize - r)));
+        if (esize < 64) ror_elem &= (1ULL << esize) - 1;
+        uint64_t imm = 0;
+        for (uint32_t off = 0; off < 64; off += esize) imm |= (ror_elem << off);
+        if (!is64) imm = static_cast<uint32_t>(imm);
+        uint64_t lhs = read_gpr(rn);
+        if (!is64) lhs = static_cast<uint32_t>(lhs);
+        uint64_t res = 0;
+        if (opc == 0) res = lhs & imm;
+        else if (opc == 1) res = lhs | imm;
+        else if (opc == 2) res = lhs ^ imm;
+        else {
+            res = lhs & imm;
+            update_nzcv_add(0, 0, res, is64);
+        }
+        if (!is64) res = static_cast<uint32_t>(res);
+        write_gpr(rd, res, opc != 3);
+        ctx_.pc = next_pc;
+        return true;
+    }
+
+    // ADD / ADDS / SUB / SUBS (extended register)
+    if ((insn & 0x1FE00000) == 0x0B200000) {
+        bool is64 = (insn >> 31) & 1;
+        bool is_sub = (insn >> 30) & 1;
+        bool set_flags = (insn >> 29) & 1;
+        uint32_t rm = (insn >> 16) & 0x1F;
+        uint32_t opt = (insn >> 13) & 7;
+        uint32_t imm3 = (insn >> 10) & 7;
+        uint32_t rn = (insn >> 5) & 0x1F;
+        uint32_t rd = insn & 0x1F;
+        uint64_t lhs = read_gpr(rn, true);
+        uint64_t rhs = read_gpr(rm);
+        switch (opt) {
+            case 0: rhs = static_cast<uint8_t>(rhs); break;
+            case 1: rhs = static_cast<uint16_t>(rhs); break;
+            case 2: rhs = static_cast<uint32_t>(rhs); break;
+            case 3: break;
+            case 4: rhs = static_cast<uint64_t>(static_cast<int8_t>(rhs)); break;
+            case 5: rhs = static_cast<uint64_t>(static_cast<int16_t>(rhs)); break;
+            case 6: rhs = static_cast<uint64_t>(static_cast<int32_t>(rhs)); break;
+            case 7: break;
+        }
+        rhs <<= imm3;
+        if (!is64) { lhs = static_cast<uint32_t>(lhs); rhs = static_cast<uint32_t>(rhs); }
+        uint64_t res = is_sub ? (lhs - rhs) : (lhs + rhs);
+        if (!is64) res = static_cast<uint32_t>(res);
+        if (set_flags) {
+            if (is_sub) update_nzcv_sub(lhs, rhs, res, is64);
+            else        update_nzcv_add(lhs, rhs, res, is64);
+        }
+        write_gpr(rd, res, !set_flags);
+        ctx_.pc = next_pc;
+        return true;
+    }
+
+    // MADD / MSUB (3-source data processing)
+    if ((insn & 0x7FE00000) == 0x1B000000) {
+        bool is64 = (insn >> 31) & 1;
+        bool sub = (insn >> 15) & 1;
+        uint32_t rm = (insn >> 16) & 0x1F;
+        uint32_t ra = (insn >> 10) & 0x1F;
+        uint32_t rn = (insn >> 5) & 0x1F;
+        uint32_t rd = insn & 0x1F;
+        uint64_t a = read_gpr(rn), b = read_gpr(rm), c = read_gpr(ra);
+        uint64_t res = sub ? (c - a * b) : (c + a * b);
+        if (!is64) res = static_cast<uint32_t>(res);
+        write_gpr(rd, res);
+        ctx_.pc = next_pc;
+        return true;
+    }
+
+    // UDIV / SDIV / LSLV / LSRV / ASRV / RORV (2-source data processing)
+    if ((insn & 0x5FE00000) == 0x1AC00000) {
+        bool is64 = (insn >> 31) & 1;
+        uint32_t opcode = (insn >> 10) & 0x3F;
+        uint32_t rm = (insn >> 16) & 0x1F;
+        uint32_t rn = (insn >> 5) & 0x1F;
+        uint32_t rd = insn & 0x1F;
+        uint64_t a = read_gpr(rn), b = read_gpr(rm);
+        uint64_t res = 0;
+        uint32_t shift_mask = is64 ? 63u : 31u;
+        if (!is64) { a = static_cast<uint32_t>(a); b = static_cast<uint32_t>(b); }
+        if (opcode == 2) res = b ? (a / b) : 0;
+        else if (opcode == 3) {
+            if (is64) res = b ? static_cast<uint64_t>(static_cast<int64_t>(a) / static_cast<int64_t>(b)) : 0;
+            else      res = b ? static_cast<uint32_t>(static_cast<int32_t>(a) / static_cast<int32_t>(b)) : 0;
+        }
+        else if (opcode == 8) res = a << (b & shift_mask);
+        else if (opcode == 9) res = a >> (b & shift_mask);
+        else if (opcode == 10) {
+            if (is64) res = static_cast<uint64_t>(static_cast<int64_t>(a) >> (b & shift_mask));
+            else      res = static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & shift_mask));
+        } else if (opcode == 11) {
+            uint32_t sh = static_cast<uint32_t>(b & shift_mask);
+            uint32_t w = is64 ? 64 : 32;
+            res = sh ? ((a >> sh) | (a << (w - sh))) : a;
+        }
+        if (!is64) res = static_cast<uint32_t>(res);
+        write_gpr(rd, res);
+        ctx_.pc = next_pc;
+        return true;
+    }
+
+    // CLZ / RBIT / REV (1-source data processing)
+    if ((insn & 0x5FFFF000) == 0x5AC00000) {
+        bool is64 = (insn >> 31) & 1;
+        uint32_t op = (insn >> 10) & 0x3F;
+        uint32_t rn = (insn >> 5) & 0x1F;
+        uint32_t rd = insn & 0x1F;
+        uint64_t v = read_gpr(rn);
+        uint64_t res = 0;
+        if (op == 4) { // CLZ
+            if (is64) res = v ? static_cast<uint64_t>(__builtin_clzll(v)) : 64;
+            else      res = static_cast<uint32_t>(v) ? static_cast<uint64_t>(__builtin_clz(static_cast<uint32_t>(v))) : 32;
+        } else if (op == 2 || op == 3) { // REV16 / REV32 / REV64
+            if (is64) res = __builtin_bswap64(v);
+            else      res = __builtin_bswap32(static_cast<uint32_t>(v));
+        }
+        write_gpr(rd, res);
+        ctx_.pc = next_pc;
+        return true;
+    }
+
+    // LDR / STR / LDRSB / LDRSH / LDRSW (unsigned immediate)
     if ((insn & 0x3B000000) == 0x39000000) {
         uint32_t size = (insn >> 30) & 3; // 0=B, 1=H, 2=W, 3=X
-        uint32_t opc = (insn >> 22) & 3;  // 0=STR, 1=LDR
+        uint32_t opc = (insn >> 22) & 3;  // 0=STR, 1=LDR, 2=LDRS(64), 3=LDRS(32)
         uint64_t imm12 = (insn >> 10) & 0xFFF;
         uint32_t rn = (insn >> 5) & 0x1F;
         uint32_t rt = insn & 0x1F;
@@ -565,16 +761,123 @@ bool Arm64Jit::step_insn(uint32_t insn) {
             else if (size == 1) ok = mmu_.w16(addr, static_cast<uint16_t>(v));
             else if (size == 2) ok = mmu_.w32(addr, static_cast<uint32_t>(v));
             else ok = mmu_.w64(addr, v);
-        } else if (opc == 1) { // LDR
+        } else { // LDR / LDRS
+            uint64_t v = 0;
+            if (size == 0) v = mmu_.r8(addr, &ok);
+            else if (size == 1) v = mmu_.r16(addr, &ok);
+            else if (size == 2) v = mmu_.r32(addr, &ok);
+            else v = mmu_.r64(addr, &ok);
+            if (ok && opc >= 2) {
+                if (size == 0) v = static_cast<uint64_t>(static_cast<int8_t>(v));
+                else if (size == 1) v = static_cast<uint64_t>(static_cast<int16_t>(v));
+                else if (size == 2) v = static_cast<uint64_t>(static_cast<int32_t>(v));
+                if (opc == 3) v = static_cast<uint32_t>(v);
+            }
+            if (ok) write_gpr(rt, v);
+        }
+        if (!ok) {
+            if (on_fault) on_fault(pc, addr, opc == 0 ? "data_abort_write" : "data_abort_read");
+            halt();
+            return false;
+        }
+        ctx_.pc = next_pc;
+        return true;
+    }
+
+    // LDR / STR (unscaled LDUR/STUR, pre-index, post-index, register-offset)
+    if ((insn & 0x3B200000) == 0x38000000) {
+        uint32_t size = (insn >> 30) & 3;
+        uint32_t opc = (insn >> 22) & 3;
+        uint32_t rn = (insn >> 5) & 0x1F;
+        uint32_t rt = insn & 0x1F;
+        uint64_t base = read_gpr(rn, true);
+        uint64_t addr = base;
+        bool writeback = false;
+        uint64_t wb_val = base;
+
+        if ((insn & 0x00200800) == 0x00200800) {
+            // Register offset [Xn, Rm, extend {#amount}]
+            uint32_t rm = (insn >> 16) & 0x1F;
+            uint32_t opt = (insn >> 13) & 7;
+            bool s_bit = (insn >> 12) & 1;
+            uint64_t idx = read_gpr(rm);
+            if (opt == 2) idx = static_cast<uint32_t>(idx);
+            else if (opt == 6) idx = static_cast<uint64_t>(static_cast<int32_t>(idx));
+            if (s_bit) idx <<= size;
+            addr = base + idx;
+        } else {
+            uint32_t mode = (insn >> 10) & 3; // 0=unscaled, 1=post, 3=pre
+            int64_t simm9 = sign_extend((insn >> 12) & 0x1FF, 9);
+            if (mode == 0) {
+                addr = base + simm9;
+            } else if (mode == 1) {
+                addr = base;
+                writeback = true;
+                wb_val = base + simm9;
+            } else if (mode == 3) {
+                addr = base + simm9;
+                writeback = true;
+                wb_val = addr;
+            }
+        }
+
+        bool ok = false;
+        if (opc == 0) {
+            uint64_t v = read_gpr(rt);
+            if (size == 0) ok = mmu_.w8(addr, static_cast<uint8_t>(v));
+            else if (size == 1) ok = mmu_.w16(addr, static_cast<uint16_t>(v));
+            else if (size == 2) ok = mmu_.w32(addr, static_cast<uint32_t>(v));
+            else ok = mmu_.w64(addr, v);
+        } else {
+            uint64_t v = 0;
+            if (size == 0) v = mmu_.r8(addr, &ok);
+            else if (size == 1) v = mmu_.r16(addr, &ok);
+            else if (size == 2) v = mmu_.r32(addr, &ok);
+            else v = mmu_.r64(addr, &ok);
+            if (ok && opc >= 2) {
+                if (size == 0) v = static_cast<uint64_t>(static_cast<int8_t>(v));
+                else if (size == 1) v = static_cast<uint64_t>(static_cast<int16_t>(v));
+                else if (size == 2) v = static_cast<uint64_t>(static_cast<int32_t>(v));
+                if (opc == 3) v = static_cast<uint32_t>(v);
+            }
+            if (ok) write_gpr(rt, v);
+        }
+        if (!ok) {
+            if (on_fault) on_fault(pc, addr, opc == 0 ? "data_abort_write" : "data_abort_read");
+            halt();
+            return false;
+        }
+        if (writeback) write_gpr(rn, wb_val, true);
+        ctx_.pc = next_pc;
+        return true;
+    }
+
+    // LDXR / STXR / LDAXR / STLXR / LDAR / STLR (single-threaded emulation)
+    if ((insn & 0x3F000000) == 0x08000000) {
+        uint32_t size = (insn >> 30) & 3;
+        bool is_load = (insn >> 22) & 1;
+        uint32_t rs = (insn >> 16) & 0x1F;
+        uint32_t rn = (insn >> 5) & 0x1F;
+        uint32_t rt = insn & 0x1F;
+        uint64_t addr = read_gpr(rn, true);
+        bool ok = false;
+        if (is_load) {
             uint64_t v = 0;
             if (size == 0) v = mmu_.r8(addr, &ok);
             else if (size == 1) v = mmu_.r16(addr, &ok);
             else if (size == 2) v = mmu_.r32(addr, &ok);
             else v = mmu_.r64(addr, &ok);
             if (ok) write_gpr(rt, v);
+        } else {
+            uint64_t v = read_gpr(rt);
+            if (size == 0) ok = mmu_.w8(addr, static_cast<uint8_t>(v));
+            else if (size == 1) ok = mmu_.w16(addr, static_cast<uint16_t>(v));
+            else if (size == 2) ok = mmu_.w32(addr, static_cast<uint32_t>(v));
+            else ok = mmu_.w64(addr, v);
+            if (ok && ((insn >> 23) & 1) == 0) write_gpr(rs, 0); // STXR status = 0 (success)
         }
         if (!ok) {
-            if (on_fault) on_fault(pc, addr, opc == 0 ? "data_abort_write" : "data_abort_read");
+            if (on_fault) on_fault(pc, addr, is_load ? "ldxr_fault" : "stxr_fault");
             halt();
             return false;
         }

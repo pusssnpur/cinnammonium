@@ -246,15 +246,21 @@ static void cinna_tl_log(const char *line) {
         return NO;
     }
 
-    NSString *dyldDst = [rootfsPath stringByAppendingPathComponent:@"usr/lib/dyld"];
-    NSString *scDst   = [rootfsPath stringByAppendingPathComponent:@"System/Library/Caches/com.apple.dyld"];
-    NSString *notDst  = [rootfsPath stringByAppendingPathComponent:@"usr/sbin/notifyd"];
-    NSString *cfpDst  = [rootfsPath stringByAppendingPathComponent:@"usr/sbin/cfprefsd"];
-    NSString *bbDst   = [rootfsPath stringByAppendingPathComponent:@"usr/libexec/backboardd"];
-    NSString *cslDst  = [rootfsPath stringByAppendingPathComponent:@"System/Library/CoreServices/Carousel.app"];
-    NSString *sbDst   = [rootfsPath stringByAppendingPathComponent:@"System/Library/CoreServices/SpringBoard.app"];
-    NSString *fndDst  = [rootfsPath stringByAppendingPathComponent:@"System/Library/CoreServices/Finder.app"];
+    NSString *launchdDst = [rootfsPath stringByAppendingPathComponent:@"sbin/launchd"];
+    NSString *xpcDst     = [rootfsPath stringByAppendingPathComponent:@"System/Library/xpc/launchd.plist"];
+    NSString *cryptexSc  = [rootfsPath stringByAppendingPathComponent:@"System/Cryptexes/OS/System/Library/Caches/com.apple.dyld"];
+    NSString *dyldDst    = [rootfsPath stringByAppendingPathComponent:@"usr/lib/dyld"];
+    NSString *scDst      = [rootfsPath stringByAppendingPathComponent:@"System/Library/Caches/com.apple.dyld"];
+    NSString *notDst     = [rootfsPath stringByAppendingPathComponent:@"usr/sbin/notifyd"];
+    NSString *cfpDst     = [rootfsPath stringByAppendingPathComponent:@"usr/sbin/cfprefsd"];
+    NSString *bbDst      = [rootfsPath stringByAppendingPathComponent:@"usr/libexec/backboardd"];
+    NSString *cslDst     = [rootfsPath stringByAppendingPathComponent:@"System/Library/CoreServices/Carousel.app"];
+    NSString *sbDst      = [rootfsPath stringByAppendingPathComponent:@"System/Library/CoreServices/SpringBoard.app"];
+    NSString *fndDst     = [rootfsPath stringByAppendingPathComponent:@"System/Library/CoreServices/Finder.app"];
 
+    tl_volume_extract(vol, "/sbin/launchd", launchdDst.UTF8String, errbuf, sizeof(errbuf));
+    tl_volume_extract(vol, "/System/Library/xpc/launchd.plist", xpcDst.UTF8String, errbuf, sizeof(errbuf));
+    tl_volume_extract(vol, "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld", cryptexSc.UTF8String, errbuf, sizeof(errbuf));
     tl_volume_extract(vol, "/usr/lib/dyld", dyldDst.UTF8String, errbuf, sizeof(errbuf));
     tl_volume_extract(vol, "/System/Library/Caches/com.apple.dyld", scDst.UTF8String, errbuf, sizeof(errbuf));
     tl_volume_extract(vol, "/usr/sbin/notifyd", notDst.UTF8String, errbuf, sizeof(errbuf));
@@ -266,6 +272,72 @@ static void cinna_tl_log(const char *line) {
 
     tl_volume_close(vol);
     tl_disk_close(disk);
+    return YES;
+}
+
+- (BOOL)bootUsermodeGuestFromRootfs:(NSString *)rootfsPath
+                            overlay:(NSString *)overlayPath
+                          profileId:(NSString *)profileId
+                         metalLayer:(nullable CAMetalLayer *)layer
+                              error:(NSError * _Nullable * _Nullable)error {
+    const auto *prof = cinna::profile::find_profile(profileId.UTF8String);
+    if (!prof) prof = cinna::profile::find_profile("ios-modern");
+    if (!prof) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"Cinnammonium" code:50
+                                     userInfo:@{NSLocalizedDescriptionKey: @"No matching device profile"}];
+        }
+        return NO;
+    }
+
+    _kernel = std::make_unique<cinna::kern::Kernel>(*prof);
+    _kernel->vfs().set_roots(rootfsPath.UTF8String, overlayPath.UTF8String);
+    _surfaces = std::make_unique<cinna::gfx::SurfaceManager>();
+    if (layer) {
+        [self attachMetalLayer:layer];
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *candidates = @[
+        @"/sbin/launchd",
+        @"/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+        @"/System/Library/CoreServices/Carousel.app/Carousel",
+        @"/usr/sbin/notifyd"
+    ];
+    NSString *entryGuest = nil;
+    for (NSString *cand in candidates) {
+        NSString *host = [rootfsPath stringByAppendingPathComponent:cand];
+        if ([fm fileExistsAtPath:host]) {
+            entryGuest = cand;
+            break;
+        }
+    }
+    if (!entryGuest) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"Cinnammonium" code:51
+                                     userInfo:@{NSLocalizedDescriptionKey: @"No /sbin/launchd or CoreServices binary found in extracted rootfs"}];
+        }
+        return NO;
+    }
+
+    std::string err;
+    auto task = _kernel->spawn_file(entryGuest.UTF8String, {entryGuest.UTF8String}, {"HOME=/var/mobile"}, &err);
+    if (!task) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"Cinnammonium" code:52
+                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:err.c_str()]}];
+        }
+        return NO;
+    }
+
+    cinna_tl_log([[NSString stringWithFormat:@"[kernel] Booting %@ (pid=%d) via Usermode XNU + AArch64 DBT...", entryGuest, task->pid] UTF8String]);
+    cinna::kern::Kernel *kernPtr = _kernel.get();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int rc = kernPtr->run_task_blocking(*task);
+        std::string out = kernPtr->vfs().take_captured_stdout();
+        if (!out.empty()) cinna_tl_log(out.c_str());
+        cinna_tl_log([[NSString stringWithFormat:@"[kernel] %@ exited with status %d", entryGuest, rc] UTF8String]);
+    });
     return YES;
 }
 

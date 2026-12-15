@@ -43,6 +43,13 @@ NS_ASSUME_NONNULL_BEGIN
                toRootfs:(NSString *)rootfsPath
                   error:(NSError * _Nullable * _Nullable)error;
 
+// Boot extracted guest /sbin/launchd (or target daemon) through Usermode XNU + AArch64 DBT
+- (BOOL)bootUsermodeGuestFromRootfs:(NSString *)rootfsPath
+                            overlay:(NSString *)overlayPath
+                          profileId:(NSString *)profileId
+                         metalLayer:(nullable CAMetalLayer *)layer
+                              error:(NSError * _Nullable * _Nullable)error;
+
 // Load & execute an extracted arm64 Mach-O natively in-process using Henge's tl_load + StikJIT split-W^X memory.
 - (BOOL)launchInProcessMachO:(NSString *)machoPath
                        error:(NSError * _Nullable * _Nullable)error;

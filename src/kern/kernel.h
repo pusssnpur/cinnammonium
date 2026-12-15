@@ -86,6 +86,9 @@ public:
 
     std::shared_ptr<Task> find_task(int32_t pid);
 
+    ipc::PortRef host_port() const { return host_port_; }
+    ipc::PortRef bootstrap_port() const { return bootstrap_port_; }
+
 private:
     std::unique_ptr<jit::Cpu> create_cpu(mem::SoftMMU& mmu, GuestArch arch);
     void wire_cpu_callbacks(Task& task, Thread& thread);

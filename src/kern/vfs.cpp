@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <random>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace cinna::kern::vfs {
@@ -108,6 +109,30 @@ int64_t Vfs::read(int guest_fd, void* buf, size_t count) {
         return 0;
     }
     return ::read(f.host_fd, buf, count);
+}
+
+int64_t Vfs::pread(int guest_fd, void* buf, size_t count, uint64_t offset) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = fds_.find(guest_fd);
+    if (it == fds_.end()) return -1;
+    const auto& f = it->second;
+    if (f.is_virtual_dev || f.host_fd < 0) return -1;
+    return ::pread(f.host_fd, buf, count, static_cast<off_t>(offset));
+}
+
+bool Vfs::fstat_size(int guest_fd, uint64_t* size_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = fds_.find(guest_fd);
+    if (it == fds_.end()) return false;
+    const auto& f = it->second;
+    if (f.is_virtual_dev || f.host_fd < 0) {
+        if (size_out) *size_out = 0;
+        return true;
+    }
+    struct stat st{};
+    if (::fstat(f.host_fd, &st) != 0) return false;
+    if (size_out) *size_out = static_cast<uint64_t>(st.st_size);
+    return true;
 }
 
 int64_t Vfs::write(int guest_fd, const void* buf, size_t count) {

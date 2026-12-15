@@ -28,7 +28,9 @@ public:
     int open(const std::string& guest_path, int flags, int mode);
     int close(int guest_fd);
     int64_t read(int guest_fd, void* buf, size_t count);
+    int64_t pread(int guest_fd, void* buf, size_t count, uint64_t offset);
     int64_t write(int guest_fd, const void* buf, size_t count);
+    bool fstat_size(int guest_fd, uint64_t* size_out);
 
     // Capture stdout/stderr output for tests & iOS console UI.
     std::string take_captured_stdout();

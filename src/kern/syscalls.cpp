@@ -316,18 +316,103 @@ void dispatch(Kernel& k, Task& task, Thread& thread, uint32_t svc_imm) {
         case kSysIssetugid: set_ret_ok(cpu, 0); return;
         case kSysThreadSelfid: set_ret_ok(cpu, thread.tid); return;
 
+        case kSysReadlink:
+            set_ret_err(cpu, kEinval);
+            return;
+
+        case kSysPread: {
+            int fd = static_cast<int>(a0);
+            size_t count = static_cast<size_t>(a2);
+            uint64_t off = a3;
+            std::vector<uint8_t> tmp(count);
+            int64_t r = k.vfs().pread(fd, tmp.data(), count, off);
+            if (r < 0) { set_ret_err(cpu, kEbadf); return; }
+            if (r > 0 && !task.mmu->write(a1, tmp.data(), static_cast<size_t>(r))) {
+                set_ret_err(cpu, kEfault);
+                return;
+            }
+            set_ret_ok(cpu, static_cast<uint64_t>(r));
+            return;
+        }
+
+        case kSysStat64:
+        case kSysLstat64: {
+            std::string path = task.mmu->read_cstr(a0);
+            std::string host = k.vfs().resolve_path(path, false);
+            std::error_code ec;
+            if (!std::filesystem::exists(host, ec)) { set_ret_err(cpu, kEnoent); return; }
+            std::vector<uint8_t> st(144, 0);
+            bool is_dir = std::filesystem::is_directory(host, ec);
+            uint32_t mode = is_dir ? 0040755u : 0100755u;
+            uint64_t sz = is_dir ? 0 : std::filesystem::file_size(host, ec);
+            std::memcpy(st.data() + 4, &mode, 2);
+            std::memcpy(st.data() + 96, &sz, 8);
+            if (a1) task.mmu->write(a1, st.data(), st.size());
+            set_ret_ok(cpu, 0);
+            return;
+        }
+
+        case kSysFstat64: {
+            uint64_t sz = 0;
+            if (!k.vfs().fstat_size(static_cast<int>(a0), &sz)) {
+                set_ret_err(cpu, kEbadf);
+                return;
+            }
+            std::vector<uint8_t> st(144, 0);
+            uint32_t mode = 0100755u;
+            std::memcpy(st.data() + 4, &mode, 2);
+            std::memcpy(st.data() + 96, &sz, 8);
+            if (a1) task.mmu->write(a1, st.data(), st.size());
+            set_ret_ok(cpu, 0);
+            return;
+        }
+
+        case kSysPosixSpawn: {
+            std::string path = task.mmu->read_cstr(a1);
+            std::vector<std::string> argv_vec;
+            if (a4) {
+                for (size_t i = 0; i < 64; ++i) {
+                    bool ok = false;
+                    uint64_t ptr = ptr64 ? task.mmu->r64(a4 + i * 8, &ok)
+                                         : task.mmu->r32(a4 + i * 4, &ok);
+                    if (!ok || !ptr) break;
+                    argv_vec.push_back(task.mmu->read_cstr(ptr));
+                }
+            }
+            std::string err;
+            auto child = k.spawn_file(path, argv_vec, {}, &err);
+            if (!child) {
+                CINNA_LOGW("bsd", "posix_spawn(%s) failed: %s", path.c_str(), err.c_str());
+                set_ret_err(cpu, kEnoent);
+                return;
+            }
+            if (a0) task.mmu->w32(a0, static_cast<uint32_t>(child->pid));
+            std::thread([&k, child]() { k.run_task_blocking(*child); }).detach();
+            set_ret_ok(cpu, 0);
+            return;
+        }
+
         case kSysMmap: {
             uint64_t addr = a0;
             uint64_t len = a1;
             uint8_t prot = static_cast<uint8_t>(a2 & 0x7);
+            uint32_t flags = static_cast<uint32_t>(a3);
+            int fd = static_cast<int>(static_cast<int32_t>(a4));
+            uint64_t off = a5;
             if (len == 0) { set_ret_err(cpu, kEinval); return; }
             if (addr == 0) {
                 addr = task.mmu->find_free(len, ptr64 ? 0x100000000ULL : 0x10000000ULL);
             }
-            if (!addr || !task.mmu->map(addr, len, prot)) {
+            if (!addr || !task.mmu->map(addr, len, prot | mem::PROT_W)) {
                 set_ret_err(cpu, kEnomem);
                 return;
             }
+            if ((flags & 0x1000u /* MAP_ANON */) == 0 && fd >= 0) {
+                std::vector<uint8_t> buf(len);
+                int64_t r = k.vfs().pread(fd, buf.data(), len, off);
+                if (r > 0) task.mmu->write(addr, buf.data(), static_cast<size_t>(r));
+            }
+            task.mmu->protect(addr, len, prot);
             set_ret_ok(cpu, addr);
             return;
         }

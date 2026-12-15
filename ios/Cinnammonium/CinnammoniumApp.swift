@@ -376,30 +376,25 @@ struct FirmwarePickerView: View {
                     try bridge.extractDmg(atPath: dmg.path, toRootfs: rootfsDir)
                 }
 
-                // Launch ordered iDroid daemon sequence in-process via Henge tl_load + StikJIT
-                let daemons = [
-                    "\(rootfsDir)/usr/sbin/notifyd",
-                    "\(rootfsDir)/usr/sbin/cfprefsd",
-                    "\(rootfsDir)/usr/libexec/backboardd",
-                    "\(rootfsDir)/System/Library/CoreServices/Carousel.app/Carousel",
-                    "\(rootfsDir)/System/Library/CoreServices/SpringBoard.app/SpringBoard",
-                    "\(rootfsDir)/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
-                ]
-                var launchedAny = false
-                for bin in daemons where fm.fileExists(atPath: bin) {
-                    launchedAny = true
-                    do {
-                        try bridge.launch(inProcessMachO: bin)
-                    } catch {
-                        await MainActor.run {
-                            self.errorMessage = "JIT/Loader: \(error.localizedDescription)"
-                        }
-                        break
+                let overlayDir = workDir.appendingPathComponent("overlay").path
+                let profileId: String = {
+                    switch family {
+                    case .watch: return "watchos-s9"
+                    case .iphone: return "ios-modern"
+                    case .ipad: return "ipados-modern"
+                    case .mac: return "macos-vmapple"
                     }
-                }
-                if !launchedAny {
+                }()
+                do {
+                    try bridge.bootUsermodeGuest(
+                        fromRootfs: rootfsDir,
+                        overlay: overlayDir,
+                        profileId: profileId,
+                        metalLayer: nil
+                    )
+                } catch {
                     await MainActor.run {
-                        self.errorMessage = "No guest Mach-O binaries found in \(rootfsDir) (check AEA key or DMG)."
+                        self.errorMessage = "Usermode Kernel: \(error.localizedDescription)"
                     }
                 }
 
